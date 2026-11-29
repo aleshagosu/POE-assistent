@@ -1,37 +1,37 @@
 @echo off
-chcp 65001 >nul
+cd /d "%~dp0"
 echo ======================================================
-echo   ExileForge — Сборка автономного ExileForge.exe
+echo   ExileForge - Building standalone ExileForge.exe
 echo ======================================================
 echo.
 
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-  echo [Ошибка] Node.js не найден. Установите Node.js 22+ с https://nodejs.org
+where node >nul 2>&1
+if errorlevel 1 (
+  echo [ERROR] Node.js not found. Install Node.js LTS from https://nodejs.org
   pause
   exit /b 1
 )
 
-echo [1/3] Установка зависимостей...
+echo [1/2] Installing dependencies...
 call npm install
-if %errorlevel% neq 0 (
-  echo [Ошибка] Не удалось выполнить npm install.
+if errorlevel 1 (
+  echo [ERROR] npm install failed.
   pause
   exit /b 1
 )
 
 echo.
-echo [2/3] Сборка фронтенда, сервера и ExileForge.exe...
+echo [2/2] Building frontend, server, and release\ExileForge.exe...
 call npm run electron:build:win
-if %errorlevel% neq 0 (
-  echo [Ошибка] Сборка ExileForge.exe завершилась с ошибкой.
+if errorlevel 1 (
+  echo [ERROR] Build failed. Check the error output above.
   pause
   exit /b 1
 )
 
 echo.
 echo ======================================================
-echo   Готово! Файл создан: release\ExileForge.exe
+echo   Done! File created: release\ExileForge.exe
 echo ======================================================
-explorer release
+if exist release explorer release
 pause
