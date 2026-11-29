@@ -11,6 +11,7 @@ import type {
   ParsedItem,
   SkillGroup,
 } from '../src/types/pob.ts';
+import { getRePoEContextForBuild } from './gameDataService.ts';
 
 const MAX_DECOMPRESSED_BYTES = 5 * 1024 * 1024; // 5 MB safety limit against zip bombs
 
@@ -587,7 +588,14 @@ export function parsePoBXml(xmlString: string, source = 'Импорт PoB'): Par
   const allocatedNodeSet = new Set(allocatedNodeList);
   const allocatedNodesCount = allocatedNodeList.length;
   const masteryAttr = String(activeSpec['@_masteryEffects'] || '').trim();
-  const masteriesCount = masteryAttr ? (masteryAttr.match(/\{[^}]+\}/g) || []).length : 0;
+  const masteryPairs: { nodeId: string; effectId: string }[] = [];
+  if (masteryAttr) {
+    const matches = masteryAttr.matchAll(/\{(\d+)\s*,\s*(\d+)\}/g);
+    for (const m of matches) {
+      masteryPairs.push({ nodeId: m[1], effectId: m[2] });
+    }
+  }
+  const masteriesCount = masteryPairs.length;
 
   // Detect Chaos Inoculation (CI):
   // - Life === 1 in PoB PlayerStat (signature of CI in PoE 1)
@@ -717,16 +725,25 @@ export function parsePoBXml(xmlString: string, source = 'Импорт PoB'): Par
     }
   }
 
-  // Jewels from Tree sockets
+  // Jewels from Tree sockets (including Cluster Jewels in main & sub-cluster sockets!)
   treeJewelIds.forEach((entry, idx) => {
     const raw = itemTextById.get(entry.itemId);
     if (raw && !seenJewelItemIds.has(entry.itemId)) {
       seenJewelItemIds.add(entry.itemId);
-      jewels.push(parseRawItem(entry.itemId, `Джевел дерева #${idx + 1}`, raw));
+      const parsedJewel = parseRawItem(entry.itemId, `Джевел дерева #${idx + 1}`, raw);
+      const isCluster =
+        parsedJewel.baseType.toLowerCase().includes('cluster jewel') ||
+        parsedJewel.name.toLowerCase().includes('cluster jewel') ||
+        raw.toLowerCase().includes('cluster jewel');
+      parsedJewel.slot = isCluster
+        ? `Кластер-джевел #${idx + 1}`
+        : `Джевел дерева #${idx + 1}`;
+      parsedJewel.socketNodeId = entry.nodeId;
+      jewels.push(parsedJewel);
     }
   });
 
-  // Also check Abyssal sockets or Jewel slots in ItemSet
+  // Also check Abyssal sockets or Jewel slots in ItemSet (e.g., Stygian Vise, Darkness Enthroned, ItemSet sockets)
   for (const [slotName, itemId] of slotItemMap.entries()) {
     if (
       (slotName.toLowerCase().includes('jewel') || slotName.toLowerCase().includes('abyssal')) &&
@@ -734,7 +751,10 @@ export function parsePoBXml(xmlString: string, source = 'Импорт PoB'): Par
       !seenJewelItemIds.has(itemId)
     ) {
       seenJewelItemIds.add(itemId);
-      jewels.push(parseRawItem(itemId, slotName, itemTextById.get(itemId)!));
+      const parsedJewel = parseRawItem(itemId, slotName, itemTextById.get(itemId)!);
+      const sockMatch = slotName.match(/(\d{4,6})/);
+      if (sockMatch) parsedJewel.socketNodeId = sockMatch[1];
+      jewels.push(parsedJewel);
     }
   }
 
@@ -894,6 +914,8 @@ export function parsePoBXml(xmlString: string, source = 'Импорт PoB'): Par
     treeVersion,
     allocatedNodesCount,
     masteriesCount,
+    allocatedNodeIds: allocatedNodeList,
+    masteryPairs,
     isChaosInoculation,
     keystones,
     stats,
@@ -921,8 +943,95 @@ export function buildContextForAI(build: ParsedBuild): string {
           `ВАЖНО — КЛЮЧЕВОЙ НАВЫК: Chaos Inoculation (CI) ВЫУЧЕН! Персонаж имеет ПОЛНЫЙ ИММУНИТЕТ к урону хаосом (Life = 1, основной пул защиты — Energy Shield). НЕ советуй собирать Chaos Resistance или +Life на вещах!`,
         ]
       : []),
+    ...getRePoEContextForBuild(build),
     `Бандиты: ${build.bandit} | Пантеон: ${build.pantheonMajor} / ${build.pantheonMinor}`,
     ``,
+    ...(build.decodedTree
+      ? (() => {
+          // Summarize special small passive stats with counts (e.g. "2x Gain 1 Rage on Melee Hit")
+          const smallStatCounts = new Map<string, number>();
+          for (const sn of build.decodedTree.specialSmallNodes || []) {
+            for (const st of sn.stats) {
+              smallStatCounts.set(st, (smallStatCounts.get(st) || 0) + 1);
+            }
+          }
+          const smallSummary = [...smallStatCounts.entries()].map(([stat, count]) =>
+            count > 1 ? `${count}x ${stat}` : stat
+          );
+
+          const clusterJewels = build.jewels.filter(
+            (j) =>
+              j.baseType.toLowerCase().includes('cluster jewel') ||
+              j.name.toLowerCase().includes('cluster jewel') ||
+              j.rawText.toLowerCase().includes('cluster jewel')
+          );
+
+          const amuletAnoint = build.equipment
+            .find((i) => i.slot === 'Amulet')
+            ?.enchantMods.concat(
+              build.equipment.find((i) => i.slot === 'Amulet')?.implicits || []
+            )
+            .find((m) => m.toLowerCase().includes('allocates '));
+
+          return [
+            `--- РАСШИФРОВАННОЕ ДЕРЕВО ТАЛАНТОВ (ИЗ GITHUB POB ${build.decodedTree.treeVersionUsed}) ---`,
+            ...(amuletAnoint ? [`Намазка на амулете (Anoint): ${amuletAnoint}`] : []),
+            ...(build.decodedTree.keystones.length > 0
+              ? [
+                  `Ключевые умения (Keystones):`,
+                  ...build.decodedTree.keystones.map(
+                    (k) => `  • ${k.name}: ${k.stats.join('; ') || '—'}`
+                  ),
+                ]
+              : []),
+            ...(build.decodedTree.ascendancyNodes.length > 0
+              ? [
+                  `Ноды Восхождения (${build.ascendancy}):`,
+                  ...build.decodedTree.ascendancyNodes
+                    .filter((n) => n.stats.length > 0)
+                    .map((n) => `  • ${n.name}: ${n.stats.join('; ')}`),
+                ]
+              : []),
+            ...(build.decodedTree.masteries.length > 0
+              ? [
+                  `Выбранные Мастери (Masteries):`,
+                  ...build.decodedTree.masteries.map(
+                    (m) => `  • [${m.masteryName}] ${m.stats.join('; ')}`
+                  ),
+                ]
+              : []),
+            ...(build.decodedTree.notables.length > 0
+              ? [
+                  `ВСЕ взятые значимые пассивки (Notables, ${build.decodedTree.notables.length} шт.):`,
+                  ...build.decodedTree.notables.map(
+                    (n) => `  • ${n.name}: ${n.stats.join('; ')}`
+                  ),
+                ]
+              : []),
+            ...(smallSummary.length > 0
+              ? [
+                  `Важные механики с малых пассивок дерева (Rage, заряды, блок, миньоны и т.д.): ${smallSummary.join(' | ')}`,
+                ]
+              : []),
+            ...(clusterJewels.length > 0
+              ? [
+                  `УСТАНОВЛЕННЫЕ КЛАСТЕР-САМОЦВЕТЫ В ДЕРЕВЕ (Cluster Jewels, ${clusterJewels.length} шт. — ОБЯЗАТЕЛЬНО УЧИТЫВАЙ ИХ!):`,
+                  ...clusterJewels.map((cj) => {
+                    const mods = [
+                      ...cj.enchantMods,
+                      ...cj.implicits,
+                      ...cj.fracturedMods,
+                      ...cj.explicits,
+                      ...cj.craftedMods,
+                    ];
+                    return `  • ${cj.baseType || 'Cluster Jewel'} «${cj.name}»: ${mods.join('; ')}`;
+                  }),
+                ]
+              : []),
+            ``,
+          ];
+        })()
+      : []),
     `--- РАСЧЁТНЫЕ СТАТЫ ИЗ POB ---`,
     `Combined/Full DPS: ${Math.round(s.combinedDps).toLocaleString('en-US')} (Total Hit DPS: ${Math.round(s.totalDps).toLocaleString('en-US')}, DoT DPS: ${Math.round(s.dotDps).toLocaleString('en-US')})`,
     `Attack/Cast Rate: ${s.attackCastRate.toFixed(2)}/s | Hit Chance: ${s.hitChance.toFixed(1)}% | Crit: ${s.critChance.toFixed(1)}% / ${Math.round(s.critMultiplier)}% multi`,
@@ -952,16 +1061,24 @@ export function buildContextForAI(build: ParsedBuild): string {
   if (build.flasks.length > 0) {
     lines.push('', '--- ФЛАСКИ ---');
     for (const fl of build.flasks) {
-      const mods = [...fl.implicits, ...fl.explicits, ...fl.craftedMods];
-      lines.push(`[${fl.slot}] (${fl.rarity}) ${fl.name}: ${mods.join('; ')}`);
+      const mods = [...fl.enchantMods, ...fl.implicits, ...fl.explicits, ...fl.craftedMods];
+      lines.push(`[${fl.slot}] (${fl.rarity}) ${fl.name}${fl.baseType && fl.baseType !== fl.name ? ` — ${fl.baseType}` : ''}: ${mods.join('; ')}`);
     }
   }
 
   if (build.jewels.length > 0) {
-    lines.push('', '--- САМОЦВЕТЫ ---');
+    lines.push('', '--- САМОЦВЕТЫ И КЛАСТЕР-ДЖЕВЕЛЫ ---');
     for (const jw of build.jewels) {
-      const mods = [...jw.implicits, ...jw.explicits, ...jw.craftedMods];
-      lines.push(`[${jw.slot}] (${jw.rarity}) ${jw.name}: ${mods.join('; ')}`);
+      const mods = [
+        ...jw.enchantMods.map((m) => `[Enchant] ${m}`),
+        ...jw.implicits.map((m) => `[Imp] ${m}`),
+        ...jw.fracturedMods.map((m) => `[Frac] ${m}`),
+        ...jw.explicits,
+        ...jw.craftedMods.map((m) => `[Crafted] ${m}`),
+      ];
+      lines.push(
+        `[${jw.slot}] (${jw.rarity}) ${jw.name}${jw.baseType && jw.baseType !== jw.name ? ` — ${jw.baseType}` : ''}: ${mods.join('; ')}`
+      );
     }
   }
 

@@ -1,14 +1,17 @@
 import { useState } from 'react';
-import { Check, Copy, Hammer, MessageSquare } from 'lucide-react';
-import type { ParsedItem } from '../types/pob';
+import { Check, Copy, Hammer, MessageSquare, Store } from 'lucide-react';
+import type { ParsedItem, StatImpactEstimate } from '../types/pob';
 import { getRarityColor, parsePoBSnippet, translateSlot } from '../utils/formatters';
+import { formatSignedCompact, formatSignedPct } from '../utils/impactEstimator';
 
 interface PoBItemCardProps {
   item?: ParsedItem;
   rawPoBText?: string;
   slotOverride?: string;
   compact?: boolean;
+  impact?: StatImpactEstimate;
   onUpgradeClick?: (slot: string, item?: ParsedItem) => void;
+  onFindMarketClick?: (slot: string, item?: ParsedItem) => void;
   onDiscussClick?: (item: ParsedItem) => void;
 }
 
@@ -17,7 +20,9 @@ export function PoBItemCard({
   rawPoBText,
   slotOverride,
   compact = false,
+  impact,
   onUpgradeClick,
+  onFindMarketClick,
   onDiscussClick,
 }: PoBItemCardProps) {
   const [copied, setCopied] = useState(false);
@@ -97,6 +102,28 @@ export function PoBItemCard({
         </button>
       </div>
 
+      {/* Estimated Build Impact Strip */}
+      {impact &&
+        impact.hasImpact &&
+        (Math.abs(impact.dpsPercent) >= 0.05 || Math.abs(impact.ehpPercent) >= 0.05) && (
+          <div
+            className="px-4 py-1.5 bg-[#0D1017] border-b border-[#1E2430] flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono tabular-nums"
+            title="Ориентировочный вклад предмета в DPS и EHP билда"
+          >
+            <span className="text-[#7D8596] font-sans text-[10px]">Вклад:</span>
+            {Math.abs(impact.dpsPercent) >= 0.05 && (
+              <span className={impact.dpsDelta >= 0 ? 'text-[#6EE7B7]' : 'text-[#F87171]'}>
+                ≈ {formatSignedCompact(impact.dpsDelta)} DPS ({formatSignedPct(impact.dpsPercent)})
+              </span>
+            )}
+            {Math.abs(impact.ehpPercent) >= 0.05 && (
+              <span className={impact.ehpDelta >= 0 ? 'text-[#7DD3FC]' : 'text-[#F87171]'}>
+                ≈ {formatSignedCompact(impact.ehpDelta)} EHP ({formatSignedPct(impact.ehpPercent)})
+              </span>
+            )}
+          </div>
+        )}
+
       {/* Modifiers body */}
       <div className={`px-4 ${compact ? 'py-2.5 text-xs' : 'py-3 text-[13px]'} space-y-2.5 flex-1`}>
         {implicits.length > 0 && (
@@ -146,18 +173,30 @@ export function PoBItemCard({
       </div>
 
       {/* Action footer */}
-      {(onUpgradeClick || onDiscussClick) && item && (
-        <div className="px-4 py-2.5 bg-[#0E1117] border-t border-[#1E2430] flex items-center justify-between gap-2">
-          {onUpgradeClick && (
-            <button
-              type="button"
-              onClick={() => onUpgradeClick(item.slot, item)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D9AD66] hover:text-[#F2CE8E] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Hammer className="w-3.5 h-3.5" />
-              <span>Подобрать замену</span>
-            </button>
-          )}
+      {(onUpgradeClick || onFindMarketClick || onDiscussClick) && item && (
+        <div className="px-4 py-2.5 bg-[#0E1117] border-t border-[#1E2430] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-3">
+            {onUpgradeClick && (
+              <button
+                type="button"
+                onClick={() => onUpgradeClick(item.slot, item)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D9AD66] hover:text-[#F2CE8E] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Hammer className="w-3.5 h-3.5" />
+                <span>Крафт</span>
+              </button>
+            )}
+            {onFindMarketClick && (
+              <button
+                type="button"
+                onClick={() => onFindMarketClick(item.slot, item)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#7DD3FC] hover:text-[#BAE6FD] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Store className="w-3.5 h-3.5" />
+                <span>На рынке</span>
+              </button>
+            )}
+          </div>
           {onDiscussClick && (
             <button
               type="button"
@@ -165,7 +204,7 @@ export function PoBItemCard({
               className="inline-flex items-center gap-1.5 text-xs font-medium text-[#9DA5B4] hover:text-[#E6E2D8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <MessageSquare className="w-3.5 h-3.5" />
-              <span>Спросить в чате</span>
+              <span>В чат</span>
             </button>
           )}
         </div>

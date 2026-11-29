@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
+  CheckCircle2,
+  Coins,
+  Database,
   FilePlus2,
   FolderSync,
   Hammer,
   Layers,
+  Loader2,
   Menu,
   MessageSquare,
   RefreshCw,
   Settings,
   Shield,
   SlidersHorizontal,
+  Store,
   Trash2,
   X,
 } from 'lucide-react';
@@ -18,6 +24,8 @@ import type {
   AiAuditResult,
   AppSettingsPublic,
   ChatMessage,
+  EconomyStatus,
+  GameDataSyncStatus,
   LocalBuildFile,
   ParsedBuild,
   ParsedItem,
@@ -30,10 +38,13 @@ import { EquipmentTab } from './components/EquipmentTab';
 import { SkillsTab } from './components/SkillsTab';
 import { ConfigTreeTab } from './components/ConfigTreeTab';
 import { CraftTab } from './components/CraftTab';
+import { MarketUpgradesTab } from './components/MarketUpgradesTab';
+import { CurrencyPriceTab } from './components/CurrencyPriceTab';
+import { LocalBuildsTree } from './components/LocalBuildsTree';
 import { AdvisorChat } from './components/AdvisorChat';
 import { SettingsModal } from './components/SettingsModal';
 
-type ActiveTab = 'overview' | 'equipment' | 'skills' | 'config' | 'craft';
+type ActiveTab = 'overview' | 'equipment' | 'skills' | 'config' | 'craft' | 'market' | 'currency';
 
 const STORAGE_KEY = 'exileforge_poe1_builds_v1';
 
@@ -91,6 +102,7 @@ export default function App() {
   const [showImport, setShowImport] = useState<boolean>(() => loadSavedBuilds().builds.length === 0);
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [craftTargetSlot, setCraftTargetSlot] = useState<string>('Ring 2');
+  const [marketTargetSlot, setMarketTargetSlot] = useState<string>('Weapon 1');
   const [samples, setSamples] = useState<SampleBuildMeta[]>([]);
 
   const [settings, setSettings] = useState<AppSettingsPublic | null>(null);
@@ -100,6 +112,11 @@ export default function App() {
   const [localFiles, setLocalFiles] = useState<LocalBuildFile[]>([]);
   const [loadingLocalPath, setLoadingLocalPath] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const [gameDataStatus, setGameDataStatus] = useState<GameDataSyncStatus | null>(null);
+  const [economyStatus, setEconomyStatus] = useState<EconomyStatus | null>(null);
+  const [checkingGameData, setCheckingGameData] = useState(false);
+  const [gameDataBannerDismissed, setGameDataBannerDismissed] = useState(false);
 
   const [auditsByBuild, setAuditsByBuild] = useState<Record<string, AiAuditResult>>({});
   const [chatsByBuild, setChatsByBuild] = useState<Record<string, ChatMessage[]>>({});
@@ -124,6 +141,77 @@ export default function App() {
     }
   }, []);
 
+  const syncGameData = useCallback(async (force = false) => {
+    setCheckingGameData(true);
+    try {
+      const [dbRes, econRes] = await Promise.all([
+        fetch('/api/game-data/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force }),
+        }).catch(() => null),
+        fetch('/api/economy/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force }),
+        }).catch(() => null),
+      ]);
+
+      if (econRes?.ok) {
+        const econData = await econRes.json();
+        if (econData.status) {
+          setEconomyStatus(econData.status as EconomyStatus);
+        }
+      }
+
+      if (dbRes?.ok) {
+        const data = await dbRes.json();
+        if (data.status) {
+          const status = data.status as GameDataSyncStatus;
+          setGameDataStatus(status);
+          setGameDataBannerDismissed(false);
+
+          // If an already-open build lacks decodedTree or specialSmallNodes (restored from localStorage), enrich it now
+          const current = activeBuildRef.current;
+          if (
+            current &&
+            (!current.decodedTree || !current.decodedTree.specialSmallNodes) &&
+            (current.allocatedNodeIds?.length || 0) > 0
+          ) {
+            try {
+              const enrichRes = await fetch('/api/pob/enrich', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ build: current }),
+              });
+              if (enrichRes.ok) {
+                const enrichData = await enrichRes.json();
+                if (enrichData.build) {
+                  const enriched = enrichData.build as ParsedBuild;
+                  setBuilds((prev) => prev.map((b) => (b.id === current.id ? enriched : b)));
+                }
+              }
+            } catch {
+              // Non-blocking
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-blocking startup check
+    } finally {
+      setCheckingGameData(false);
+    }
+  }, []);
+
+  const handleEconomyLeagueUpdated = useCallback((league: string, divineRate: number) => {
+    setEconomyStatus((prev) => {
+      if (!prev) return prev;
+      if (prev.league === league && prev.divineChaosRate === divineRate) return prev;
+      return { ...prev, league, divineChaosRate: divineRate };
+    });
+  }, []);
+
   useEffect(() => {
     fetch('/api/samples')
       .then((res) => res.json())
@@ -140,7 +228,8 @@ export default function App() {
       .catch(() => {});
 
     void refreshLocalBuilds();
-  }, [refreshLocalBuilds]);
+    void syncGameData(false);
+  }, [refreshLocalBuilds, syncGameData]);
 
   // Live SSE auto-sync when user presses Ctrl+S in Path of Building
   useEffect(() => {
@@ -254,6 +343,11 @@ export default function App() {
     setActiveTab('craft');
   };
 
+  const handleJumpToMarket = (slot: string) => {
+    setMarketTargetSlot(slot);
+    setActiveTab('market');
+  };
+
   const handleDiscussItem = (item: ParsedItem) => {
     const mods = [
       ...item.implicits,
@@ -272,6 +366,7 @@ export default function App() {
     { id: 'skills', label: 'Камни и связки', icon: Layers },
     { id: 'config', label: 'Дерево и Config', icon: SlidersHorizontal },
     { id: 'craft', label: 'Крафт под PoB', icon: Hammer },
+    { id: 'market', label: 'Улучшения с рынка', icon: Store },
   ];
 
   const currentChatMessages = activeBuild ? chatsByBuild[activeBuild.id] || [] : [];
@@ -332,10 +427,10 @@ export default function App() {
           </button>
         </div>
 
-        {/* Navigation for Active Build */}
-        {activeBuild && !showImport && (
-          <nav className="p-3 space-y-1 border-b border-[#1C212D]" aria-label="Разделы билда">
-            {navItems.map((item) => {
+        {/* Navigation for Active Build + Always-available Currency Price */}
+        <nav className="p-3 space-y-1 border-b border-[#1C212D]" aria-label="Разделы приложения">
+          {activeBuild && !showImport &&
+            navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
@@ -352,13 +447,42 @@ export default function App() {
                       : 'text-[#969EAE] hover:text-[#E6E2D8] hover:bg-[#151A24]'
                   }`}
                 >
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#C89B54]' : 'text-[#6F788A]'}`} />
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#C89B54]' : 'text-[#6F788A]'}`}
+                  />
                   <span>{item.label}</span>
                 </button>
               );
             })}
-          </nav>
-        )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('currency');
+              setShowImport(false);
+              setMobileMenuOpen(false);
+            }}
+            className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'currency' && !showImport
+                ? 'bg-[#1B2230] text-[#F3EAD8]'
+                : 'text-[#969EAE] hover:text-[#E6E2D8] hover:bg-[#151A24]'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5 min-w-0">
+              <Coins
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'currency' && !showImport ? 'text-[#C89B54]' : 'text-[#6F788A]'
+                }`}
+              />
+              <span>Currency Price</span>
+            </span>
+            {economyStatus?.ok && economyStatus.divineChaosRate > 0 && (
+              <span className="font-mono text-[10px] text-[#D9AD66] tabular-nums">
+                {Math.round(economyStatus.divineChaosRate)}c
+              </span>
+            )}
+          </button>
+        </nav>
 
         {/* Saved Builds + Local PoB Folder */}
         <div className="flex-1 overflow-y-auto p-3 space-y-4">
@@ -380,27 +504,13 @@ export default function App() {
             </div>
 
             {localDirExists && localFiles.length > 0 ? (
-              <div className="space-y-0.5">
-                {localFiles.slice(0, 15).map((file) => {
-                  const isCurrent = !showImport && activeBuild?.source === `PoB · ${file.relativePath}`;
-                  return (
-                    <button
-                      key={file.relativePath}
-                      type="button"
-                      disabled={loadingLocalPath === file.relativePath}
-                      onClick={() => void handleLoadLocalFile(file.relativePath)}
-                      className={`w-full text-left px-3 py-1.5 rounded-lg text-xs transition-colors truncate cursor-pointer ${
-                        isCurrent
-                          ? 'bg-[#181E2B] text-[#F2D399]'
-                          : 'text-[#9FA7B7] hover:bg-[#141821] hover:text-[#E6E2D8]'
-                      }`}
-                      title={file.relativePath}
-                    >
-                      {loadingLocalPath === file.relativePath ? 'Загрузка...' : file.displayName}
-                    </button>
-                  );
-                })}
-              </div>
+              <LocalBuildsTree
+                files={localFiles}
+                activeSource={activeBuild?.source}
+                showImport={showImport}
+                loadingLocalPath={loadingLocalPath}
+                onSelectFile={(relPath) => void handleLoadLocalFile(relPath)}
+              />
             ) : (
               <button
                 type="button"
@@ -467,8 +577,56 @@ export default function App() {
           </div>
         </div>
 
-        {/* Sidebar Footer: AI Provider & Settings Button */}
-        <div className="p-3 border-t border-[#1C212D] shrink-0">
+        {/* Sidebar Footer: Game Data Status + AI Provider & Settings Button */}
+        <div className="p-3 border-t border-[#1C212D] space-y-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsOpen(true);
+              setMobileMenuOpen(false);
+            }}
+            title={
+              gameDataStatus
+                ? `${gameDataStatus.summaryMessage} Нажмите, чтобы открыть настройки базы знаний.`
+                : 'Проверка актуальности баз GitHub PoB и RePoE...'
+            }
+            className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-[#1E2430] bg-[#0D1017] hover:border-[#2F3748] text-[11px] transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0 text-[#9DA5B4]">
+              {checkingGameData ? (
+                <Loader2 className="w-3 h-3 animate-spin text-[#C89B54] shrink-0" />
+              ) : gameDataStatus?.overallStatus === 'error' ? (
+                <AlertCircle className="w-3 h-3 text-[#E56B6B] shrink-0" />
+              ) : (
+                <Database className="w-3 h-3 text-[#52D69A] shrink-0" />
+              )}
+              <span className="truncate">
+                {checkingGameData
+                  ? 'Проверка баз PoE...'
+                  : gameDataStatus
+                    ? `PoB ${gameDataStatus.pob.version} · RePoE ${gameDataStatus.repoe.version.split('.').slice(0, 2).join('.')}`
+                    : 'База PoE 1'}
+              </span>
+            </span>
+            {gameDataStatus && !checkingGameData && (
+              <span
+                className={`shrink-0 font-mono text-[10px] ${
+                  gameDataStatus.overallStatus === 'error'
+                    ? 'text-[#E56B6B]'
+                    : gameDataStatus.overallStatus === 'cached_offline'
+                      ? 'text-[#EAB308]'
+                      : 'text-[#6EE7B7]'
+                }`}
+              >
+                {gameDataStatus.overallStatus === 'error'
+                  ? 'ошибка'
+                  : gameDataStatus.overallStatus === 'cached_offline'
+                    ? 'кэш'
+                    : 'OK'}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -505,7 +663,11 @@ export default function App() {
             <div className="flex items-center gap-2 text-xs text-[#8E96A6] min-w-0 truncate">
               <span className="whitespace-nowrap shrink-0">PoE 1</span>
               <span aria-hidden="true">/</span>
-              {showImport || !activeBuild ? (
+              {activeTab === 'currency' && !showImport ? (
+                <span className="text-[#EFE9DC] font-medium truncate">
+                  Currency Price · {economyStatus?.league || 'Covens'}
+                </span>
+              ) : showImport || !activeBuild ? (
                 <span className="text-[#EFE9DC] font-medium truncate">Импорт Path of Building</span>
               ) : (
                 <>
@@ -520,7 +682,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {activeBuild && !showImport && (
+            {activeBuild && !showImport && activeTab !== 'currency' && (
               <button
                 type="button"
                 onClick={() => setMobileChatOpen((v) => !v)}
@@ -544,6 +706,59 @@ export default function App() {
           </div>
         </header>
 
+        {/* Startup PoE 1 Knowledge Base & Market Verification Banner */}
+        {!gameDataBannerDismissed && (checkingGameData || gameDataStatus) && (
+          <div
+            className={`px-5 py-2 border-b text-xs flex items-center justify-between gap-3 shrink-0 ${
+              checkingGameData
+                ? 'bg-[#12161E] border-[#222938] text-[#B8BFC9]'
+                : gameDataStatus?.overallStatus === 'error'
+                  ? 'bg-[#231214] border-[#5E262A] text-[#F3B1B1]'
+                  : gameDataStatus?.overallStatus === 'cached_offline'
+                    ? 'bg-[#20190D] border-[#57431D] text-[#F2D399]'
+                    : 'bg-[#112119] border-[#234B38] text-[#9CE3BE]'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {checkingGameData ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C89B54] shrink-0" />
+              ) : gameDataStatus?.overallStatus === 'error' ? (
+                <AlertCircle className="w-3.5 h-3.5 text-[#E56B6B] shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#52D69A] shrink-0" />
+              )}
+              <span className="truncate">
+                {checkingGameData
+                  ? 'Проверка актуальности баз PoE 1 (GitHub PoB · RePoE · цены poe.ninja)...'
+                  : `${gameDataStatus?.summaryMessage || ''}${
+                      economyStatus?.ok
+                        ? ` · Цены ${economyStatus.league}: 1 Div = ${economyStatus.divineChaosRate}c`
+                        : ''
+                    }`}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              {!checkingGameData && gameDataStatus && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="text-[11px] underline underline-offset-2 opacity-90 hover:opacity-100 whitespace-nowrap cursor-pointer"
+                >
+                  Подробнее
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setGameDataBannerDismissed(true)}
+                className="opacity-80 hover:opacity-100 cursor-pointer"
+                aria-label="Скрыть статус баз данных"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Auto-sync notification strip */}
         {syncNotice && (
           <div className="px-5 py-2 bg-[#16211B] border-b border-[#264636] text-xs text-[#9CE3BE] flex items-center justify-between gap-3 shrink-0">
@@ -562,7 +777,15 @@ export default function App() {
         {/* Body Viewport: Split Workspace (Inspector + Right AI Advisor) */}
         <div className="flex-1 flex min-h-0 overflow-hidden relative">
           <main className="flex-1 overflow-y-auto min-w-0">
-            {showImport || !activeBuild ? (
+            {activeTab === 'currency' && !showImport ? (
+              <div className="max-w-6xl mx-auto px-5 md:px-7 py-6">
+                <CurrencyPriceTab
+                  initialLeagues={economyStatus?.leagues || []}
+                  initialLeague={economyStatus?.league || 'Covens'}
+                  onLeagueUpdated={handleEconomyLeagueUpdated}
+                />
+              </div>
+            ) : showImport || !activeBuild ? (
               <ImportView
                 samples={samples}
                 onBuildLoaded={handleBuildLoaded}
@@ -603,6 +826,7 @@ export default function App() {
                   <EquipmentTab
                     build={activeBuild}
                     onUpgradeItem={(slot) => handleJumpToCraft(slot)}
+                    onFindMarket={(slot) => handleJumpToMarket(slot)}
                     onDiscussItem={handleDiscussItem}
                   />
                 )}
@@ -618,12 +842,23 @@ export default function App() {
                 {activeTab === 'craft' && (
                   <CraftTab build={activeBuild} initialSlot={craftTargetSlot} />
                 )}
+
+                {activeTab === 'market' && (
+                  <MarketUpgradesTab
+                    build={activeBuild}
+                    initialSlot={marketTargetSlot}
+                    leagues={economyStatus?.leagues || []}
+                    defaultLeague={economyStatus?.league || 'Covens'}
+                    hasPoeSessId={Boolean(settings?.hasPoeSessId)}
+                    onOpenSettings={() => setSettingsOpen(true)}
+                  />
+                )}
               </div>
             )}
           </main>
 
           {/* Persistent Right AI Advisor Pane (Desktop XL+, slide-over on smaller screens) */}
-          {activeBuild && !showImport && (
+          {activeBuild && !showImport && activeTab !== 'currency' && (
             <aside
               className={`${
                 mobileChatOpen
@@ -653,6 +888,10 @@ export default function App() {
         settings={settings}
         localDirExists={localDirExists}
         localFilesCount={localFiles.length}
+        gameDataStatus={gameDataStatus}
+        economyStatus={economyStatus}
+        checkingGameData={checkingGameData}
+        onSyncGameData={syncGameData}
         onClose={() => setSettingsOpen(false)}
         onSettingsSaved={(updated) => {
           setSettings(updated);

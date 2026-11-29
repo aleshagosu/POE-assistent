@@ -17,6 +17,7 @@ export interface ParsedItem {
   corrupted: boolean;
   synthesised: boolean;
   influences: string[];
+  socketNodeId?: string;
   rawText: string;
   pobCopyText: string;
 }
@@ -102,6 +103,52 @@ export interface BuildDiagnostic {
   metric?: string;
 }
 
+export interface DecodedPassiveNode {
+  id: string;
+  name: string;
+  kind: 'keystone' | 'notable' | 'ascendancy' | 'jewel' | 'small';
+  ascendancyName?: string;
+  stats: string[];
+}
+
+export interface DecodedMasteryEffect {
+  nodeId: string;
+  effectId: string;
+  masteryName: string;
+  stats: string[];
+}
+
+export interface DecodedTreeSummary {
+  treeVersionUsed: string;
+  totalMatchedNodes: number;
+  keystones: DecodedPassiveNode[];
+  ascendancyNodes: DecodedPassiveNode[];
+  notables: DecodedPassiveNode[];
+  masteries: DecodedMasteryEffect[];
+  specialSmallNodes?: DecodedPassiveNode[];
+  jewelSocketsCount: number;
+}
+
+export interface PassiveTreeLayoutNode {
+  id: string;
+  x: number;
+  y: number;
+  name: string;
+  kind: 'keystone' | 'notable' | 'ascendancy' | 'mastery' | 'jewel' | 'small';
+  ascendancyName?: string;
+  stats: string[];
+}
+
+export interface PassiveTreeLayout {
+  version: string;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  nodes: PassiveTreeLayoutNode[];
+  edges: Array<[string, string]>;
+}
+
 export interface ParsedBuild {
   id: string;
   name: string;
@@ -117,6 +164,9 @@ export interface ParsedBuild {
   treeVersion: string;
   allocatedNodesCount: number;
   masteriesCount: number;
+  allocatedNodeIds?: string[];
+  masteryPairs?: { nodeId: string; effectId: string }[];
+  decodedTree?: DecodedTreeSummary;
   isChaosInoculation?: boolean;
   keystones?: string[];
   stats: BuildStats;
@@ -149,12 +199,32 @@ export interface AiAuditResult {
   gemAndConfigTips: string[];
 }
 
+export interface DetailedCraftStep {
+  stepNumber: number;
+  title: string;
+  instruction: string;
+  currencyNeeded: string;
+  estimatedOdds: string;
+  warningOrTip?: string;
+}
+
+export interface CraftCurrencyItem {
+  currency: string;
+  quantity: string;
+  estimatedCost: string;
+  purpose: string;
+}
+
 export interface CraftItemResult {
   itemTitle: string;
   slot: string;
   estimatedCost: string;
+  baseRecommendation?: string;
+  overallSuccessOdds?: string;
   pobCustomItem: string;
   whyUpgrade: string;
+  currencyShoppingList?: CraftCurrencyItem[];
+  detailedSteps?: DetailedCraftStep[];
   craftingSteps: string[];
   tradeSearchFilters: string[];
 }
@@ -179,6 +249,7 @@ export type AiProvider = 'gemini' | 'ollama';
 
 export interface AppSettingsPublic {
   provider: AiProvider;
+  geminiModel: string;
   ollamaUrl: string;
   ollamaModel: string;
   pobBuildsDir: string;
@@ -186,6 +257,16 @@ export interface AppSettingsPublic {
   isElectron: boolean;
   hasServerGeminiKey: boolean;
   hasDesktopGeminiKey: boolean;
+  hasPoeSessId?: boolean;
+}
+
+export interface GeminiTestResult {
+  ok: boolean;
+  latencyMs: number;
+  workingModel?: string;
+  availableModels?: { id: string; displayName: string }[];
+  message: string;
+  rawDetail?: string;
 }
 
 export interface LocalBuildFile {
@@ -201,6 +282,156 @@ export interface OllamaModelInfo {
   sizeBytes: number;
   modifiedAt?: string;
   parameterSize?: string;
+}
+
+export type GameDataSyncState = 'up_to_date' | 'updated' | 'cached_offline' | 'error';
+
+export interface GameDataSourceStatus {
+  ok: boolean;
+  status: GameDataSyncState;
+  version: string;
+  checkedAt: string;
+  syncedAt?: string;
+  itemCountLabel: string;
+  detail: string;
+}
+
+export interface GameDataSyncStatus {
+  overallStatus: GameDataSyncState;
+  checkedAt: string;
+  latencyMs: number;
+  summaryMessage: string;
+  pob: GameDataSourceStatus & {
+    cachedTreeVersions: string[];
+    latestCommitDate?: string;
+  };
+  repoe: GameDataSourceStatus & {
+    gemsCount: number;
+    modsCount: number;
+    baseItemsCount: number;
+    benchOptionsCount: number;
+    essencesCount: number;
+    fossilsCount: number;
+    clusterJewelsCount: number;
+    clusterNotablesCount: number;
+  };
+}
+
+export type EconomyCategory =
+  | 'Currency'
+  | 'Thread'
+  | 'Essence'
+  | 'Fossil'
+  | 'Fragment'
+  | 'Astrolabe'
+  | 'Omen'
+  | 'Runegraft'
+  | 'Tattoo'
+  | 'Oil'
+  | 'DeliriumOrb'
+  | 'DivinationCard';
+
+export interface EconomyLeagueInfo {
+  name: string;
+  displayName: string;
+  url: string;
+}
+
+export interface CurrencyPriceEntry {
+  id: string;
+  name: string;
+  category: string;
+  image: string;
+  chaosValue: number;
+  divineValue: number;
+  volumeChaos: number;
+  change7d: number;
+  sparkline: number[];
+}
+
+export interface EconomySnapshot {
+  league: string;
+  category: EconomyCategory;
+  divineChaosRate: number;
+  updatedAt: string;
+  fromCache: boolean;
+  items: CurrencyPriceEntry[];
+}
+
+export interface EconomyStatus {
+  ok: boolean;
+  league: string;
+  leagues: EconomyLeagueInfo[];
+  divineChaosRate: number;
+  currencyCount: number;
+  updatedAt: string;
+  latencyMs: number;
+  fromCache: boolean;
+  summaryMessage: string;
+  error?: string;
+}
+
+export interface StatImpactEstimate {
+  dpsDelta: number;
+  dpsPercent: number;
+  ehpDelta: number;
+  ehpPercent: number;
+  lifeDelta: number;
+  esDelta: number;
+  hasImpact: boolean;
+  notes: string[];
+}
+
+export type TradeStatusOption = 'securable' | 'available' | 'online' | 'any';
+
+export interface TradeWeightFilter {
+  id: string;
+  label: string;
+  weight: number;
+  enabled: boolean;
+  min?: number;
+}
+
+export interface TradeStatCatalogEntry {
+  id: string;
+  label: string;
+  group: 'Защита' | 'Урон' | 'Миньоны' | 'Атрибуты и утилити';
+}
+
+export interface MarketUpgradeListing {
+  id: string;
+  name: string;
+  baseType: string;
+  rarity: ItemRarity;
+  icon: string;
+  itemLevel?: number;
+  corrupted: boolean;
+  priceAmount: number;
+  priceCurrency: string;
+  priceLabel: string;
+  sellerAccount: string;
+  indexedAt?: string;
+  whisper?: string;
+  implicits: string[];
+  explicits: string[];
+  craftedMods: string[];
+  fracturedMods: string[];
+  enchantMods: string[];
+  weightedScore: number;
+  impactDelta: StatImpactEstimate;
+  pobCopyText: string;
+}
+
+export interface MarketSearchResponse {
+  ok: boolean;
+  liveMode: boolean;
+  league: string;
+  slot: string;
+  tradeUrl: string;
+  totalMatches?: number;
+  listings: MarketUpgradeListing[];
+  infoMessage?: string;
+  error?: string;
 }
 
 declare global {

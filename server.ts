@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   getPublicSettings,
   getRuntimeSettings,
+  isElectronRuntime,
   loadDesktopSettingsFromDisk,
   updateRuntimeSettings,
 } from './server/desktopConfig.ts';
@@ -15,6 +16,7 @@ import {
   craftPoBItemWithAI,
   formatFriendlyGeminiError,
   streamBuildChat,
+  testGeminiConnection,
 } from './server/geminiService.ts';
 import {
   listLocalPoBBuilds,
@@ -27,9 +29,30 @@ import {
   listOllamaModels,
   streamBuildChatWithOllama,
 } from './server/ollamaService.ts';
+import {
+  fetchEconomyLeagues,
+  getActiveEconomyLeague,
+  getCachedEconomyStatus,
+  getEconomyPrices,
+  isValidEconomyCategory,
+  syncEconomyOnStartup,
+} from './server/economyService.ts';
+import {
+  checkAndSyncGameData,
+  enrichBuildWithGameData,
+  getCachedGameDataStatus,
+  getPassiveTreeLayout,
+} from './server/gameDataService.ts';
+import {
+  TRADE_STAT_CATALOG,
+  buildTradeQueryPayload,
+  buildTradeWebUrl,
+  generateSmartWeightsForSlot,
+  searchMarketUpgrades,
+} from './server/tradeService.ts';
 import { decodePoBCode, parsePoBXml } from './server/pobParser.ts';
 import { SAMPLE_BUILDS_META, SAMPLE_BUILDS_XML } from './server/sampleBuilds.ts';
-import type { ChatMessage, ParsedBuild } from './src/types/pob.ts';
+import type { ChatMessage, EconomyCategory, ParsedBuild } from './src/types/pob.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -159,11 +182,216 @@ export async function startExileForgeServer(
   const initialSettings = getRuntimeSettings();
   localBuildsWatcher.configure(initialSettings.pobBuildsDir, initialSettings.autoWatchBuilds);
 
+  // Trigger non-blocking PoB GitHub + RePoE + poe.ninja freshness checks on server startup
+  void checkAndSyncGameData(false)
+    .then((status) => {
+      console.log(`[ExileForge DB] ${status.summaryMessage} (${status.latencyMs}ms)`);
+    })
+    .catch((err) => {
+      console.warn('[ExileForge DB] Startup sync check failed:', err);
+    });
+
+  void syncEconomyOnStartup(false)
+    .then((status) => {
+      console.log(`[ExileForge Economy] ${status.summaryMessage} (${status.latencyMs}ms)`);
+    })
+    .catch((err) => {
+      console.warn('[ExileForge Economy] Startup economy sync failed:', err);
+    });
+
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, isElectron: process.env.EXILEFORGE_ELECTRON === '1' });
+  });
+
+  // Game data knowledge base routes (PoB GitHub TreeData + RePoE)
+  app.get('/api/game-data/status', async (_req, res) => {
+    try {
+      const cached = getCachedGameDataStatus();
+      const status = cached ?? (await checkAndSyncGameData(false));
+      res.json({ status });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка проверки баз данных PoE 1.',
+      });
+    }
+  });
+
+  app.post('/api/game-data/sync', async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const status = await checkAndSyncGameData(force);
+      res.json({ status });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка синхронизации баз данных PoE 1.',
+      });
+    }
+  });
+
+  app.post('/api/pob/enrich', async (req, res) => {
+    try {
+      const build = req.body?.build as ParsedBuild | undefined;
+      if (!build || typeof build !== 'object' || !build.stats) {
+        res.status(400).json({ error: 'Не переданы данные билда для расшифровки дерева.' });
+        return;
+      }
+      const enriched = await enrichBuildWithGameData(build);
+      res.json({ build: enriched });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Не удалось расшифровать дерево талантов.',
+      });
+    }
+  });
+
+  app.get('/api/game-data/tree-layout', async (req, res) => {
+    try {
+      const version = typeof req.query.version === 'string' ? req.query.version : undefined;
+      const layout = await getPassiveTreeLayout(version);
+      if (!layout) {
+        res.status(404).json({ error: 'Схема дерева талантов ещё не загружена.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.json({ layout });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Не удалось получить геометрию дерева PoB.',
+      });
+    }
+  });
+
+  // Live Economy / Currency Price routes (poe.ninja)
+  app.get('/api/economy/leagues', async (_req, res) => {
+    try {
+      const leagues = await fetchEconomyLeagues(false);
+      res.json({
+        leagues,
+        activeLeague: getActiveEconomyLeague(),
+        status: getCachedEconomyStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Не удалось получить список лиг PoE 1.',
+      });
+    }
+  });
+
+  app.get('/api/economy/prices', async (req, res) => {
+    try {
+      const league = typeof req.query.league === 'string' ? req.query.league : undefined;
+      const rawCat = typeof req.query.category === 'string' ? req.query.category : 'Currency';
+      const category: EconomyCategory = isValidEconomyCategory(rawCat) ? rawCat : 'Currency';
+      const force = req.query.force === '1' || req.query.force === 'true';
+
+      const snapshot = await getEconomyPrices(league, category, force);
+      res.json({ snapshot });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Не удалось загрузить цены валюты с poe.ninja.',
+      });
+    }
+  });
+
+  app.post('/api/economy/sync', async (req, res) => {
+    try {
+      const force = Boolean(req.body?.force);
+      const league = typeof req.body?.league === 'string' ? req.body.league : undefined;
+      const status = await syncEconomyOnStartup(force, league);
+      res.json({ status });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка синхронизации цен валюты.',
+      });
+    }
+  });
+
+  // Market Upgrades (PoE 1 Trade weighted search & live listings)
+  app.post('/api/market/suggest-weights', (req, res) => {
+    try {
+      const build = req.body?.build as ParsedBuild | undefined;
+      const slot = typeof req.body?.slot === 'string' ? req.body.slot : 'Ring 1';
+      const league = typeof req.body?.league === 'string' ? req.body.league : getActiveEconomyLeague();
+      const maxPrice = typeof req.body?.maxPrice === 'number' ? req.body.maxPrice : undefined;
+      const priceCurrency = req.body?.priceCurrency === 'chaos' ? 'chaos' : 'divine';
+      const status =
+        req.body?.status === 'online' ||
+        req.body?.status === 'any' ||
+        req.body?.status === 'available'
+          ? req.body.status
+          : 'securable';
+
+      if (!build || !build.stats) {
+        res.status(400).json({ error: 'Не переданы данные билда для подбора весов.' });
+        return;
+      }
+
+      const weights = generateSmartWeightsForSlot(build, slot);
+      const currentItem =
+        build.equipment.find((i) => i.slot === slot) || build.jewels.find((j) => j.slot === slot);
+      const payload = buildTradeQueryPayload({
+        slot,
+        currentItem,
+        weights,
+        maxPrice,
+        priceCurrency,
+        status,
+      });
+      const tradeUrl = buildTradeWebUrl(league, payload);
+
+      res.json({
+        weights,
+        catalog: TRADE_STAT_CATALOG,
+        tradeUrl,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Не удалось рассчитать веса поиска.',
+      });
+    }
+  });
+
+  app.post('/api/market/search', async (req, res) => {
+    try {
+      const build = req.body?.build as ParsedBuild | undefined;
+      const slot = typeof req.body?.slot === 'string' ? req.body.slot : 'Ring 1';
+      const league = typeof req.body?.league === 'string' ? req.body.league : getActiveEconomyLeague();
+      const weights = Array.isArray(req.body?.weights) ? req.body.weights : [];
+      const maxPrice = typeof req.body?.maxPrice === 'number' ? req.body.maxPrice : undefined;
+      const priceCurrency = req.body?.priceCurrency === 'chaos' ? 'chaos' : 'divine';
+      const status =
+        req.body?.status === 'online' ||
+        req.body?.status === 'any' ||
+        req.body?.status === 'available'
+          ? req.body.status
+          : 'securable';
+      const minItemLevel =
+        typeof req.body?.minItemLevel === 'number' ? req.body.minItemLevel : undefined;
+
+      if (!build || !build.stats) {
+        res.status(400).json({ error: 'Не переданы данные билда для поиска на рынке.' });
+        return;
+      }
+
+      const result = await searchMarketUpgrades({
+        build,
+        league,
+        slot,
+        weights,
+        maxPrice,
+        priceCurrency,
+        status,
+        minItemLevel,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка при поиске улучшений на рынке.',
+      });
+    }
   });
 
   // Settings & AI provider routes
@@ -175,18 +403,42 @@ export async function startExileForgeServer(
     try {
       const updated = updateRuntimeSettings({
         provider: req.body?.provider,
+        geminiModel: req.body?.geminiModel,
         ollamaUrl: req.body?.ollamaUrl,
         ollamaModel: req.body?.ollamaModel,
         pobBuildsDir: req.body?.pobBuildsDir,
         autoWatchBuilds: req.body?.autoWatchBuilds,
         desktopGeminiApiKey: req.body?.desktopGeminiApiKey,
         clearDesktopGeminiKey: Boolean(req.body?.clearDesktopGeminiKey),
+        poeSessId: req.body?.poeSessId,
+        clearPoeSessId: Boolean(req.body?.clearPoeSessId),
       });
       localBuildsWatcher.configure(updated.pobBuildsDir, updated.autoWatchBuilds);
       res.json({ settings: updated });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Не удалось сохранить настройки.',
+      });
+    }
+  });
+
+  app.post('/api/gemini/test', async (req, res) => {
+    try {
+      const overrideKey =
+        isElectronRuntime() && typeof req.body?.desktopGeminiApiKey === 'string'
+          ? req.body.desktopGeminiApiKey
+          : undefined;
+      const preferredModel =
+        typeof req.body?.geminiModel === 'string' ? req.body.geminiModel : undefined;
+      const result = await testGeminiConnection(overrideKey, preferredModel);
+      res.json({ result });
+    } catch (err) {
+      res.status(500).json({
+        result: {
+          ok: false,
+          latencyMs: 0,
+          message: formatFriendlyGeminiError(err),
+        },
       });
     }
   });
@@ -213,11 +465,12 @@ export async function startExileForgeServer(
     res.json(listing);
   });
 
-  app.post('/api/local-builds/load', (req, res) => {
+  app.post('/api/local-builds/load', async (req, res) => {
     try {
       const relativePath = typeof req.body?.relativePath === 'string' ? req.body.relativePath : '';
       const { pobBuildsDir } = getRuntimeSettings();
-      const build = loadLocalPoBBuild(pobBuildsDir, relativePath);
+      const parsed = loadLocalPoBBuild(pobBuildsDir, relativePath);
+      const build = await enrichBuildWithGameData(parsed);
       res.json({ build });
     } catch (err) {
       res.status(400).json({
@@ -235,7 +488,7 @@ export async function startExileForgeServer(
     res.json({ samples: SAMPLE_BUILDS_META });
   });
 
-  app.post('/api/pob/sample', (req, res) => {
+  app.post('/api/pob/sample', async (req, res) => {
     try {
       const sampleId = typeof req.body?.sampleId === 'string' ? req.body.sampleId : '';
       const xml = SAMPLE_BUILDS_XML[sampleId];
@@ -244,7 +497,8 @@ export async function startExileForgeServer(
         res.status(404).json({ error: 'Демо-билд не найден.' });
         return;
       }
-      const build = parsePoBXml(xml, `Демо · ${meta.title}`);
+      const parsed = parsePoBXml(xml, `Демо · ${meta.title}`);
+      const build = await enrichBuildWithGameData(parsed);
       res.json({ build });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка разбора демо-билда.' });
@@ -282,7 +536,8 @@ export async function startExileForgeServer(
         return;
       }
 
-      const build = parsePoBXml(xml, source);
+      const parsed = parsePoBXml(xml, source);
+      const build = await enrichBuildWithGameData(parsed);
       res.json({ build });
     } catch (err) {
       res.status(400).json({

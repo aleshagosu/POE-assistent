@@ -2,19 +2,34 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
+  Database,
   FolderOpen,
+  KeyRound,
   Loader2,
   RefreshCw,
   Trash2,
+  Wifi,
   X,
 } from 'lucide-react';
-import type { AiProvider, AppSettingsPublic, OllamaModelInfo } from '../types/pob';
+import type {
+  AiProvider,
+  AppSettingsPublic,
+  EconomyStatus,
+  GameDataSyncStatus,
+  GeminiTestResult,
+  OllamaModelInfo,
+} from '../types/pob';
 
 interface SettingsModalProps {
   isOpen: boolean;
   settings: AppSettingsPublic | null;
   localDirExists: boolean;
   localFilesCount: number;
+  gameDataStatus: GameDataSyncStatus | null;
+  economyStatus: EconomyStatus | null;
+  checkingGameData: boolean;
+  onSyncGameData: (force: boolean) => Promise<void>;
   onClose: () => void;
   onSettingsSaved: (updated: AppSettingsPublic) => void;
 }
@@ -30,15 +45,25 @@ export function SettingsModal({
   settings,
   localDirExists,
   localFilesCount,
+  gameDataStatus,
+  economyStatus,
+  checkingGameData,
+  onSyncGameData,
   onClose,
   onSettingsSaved,
 }: SettingsModalProps) {
   const [provider, setProvider] = useState<AiProvider>('gemini');
+  const [geminiModel, setGeminiModel] = useState('gemini-4-hydrogen');
   const [ollamaUrl, setOllamaUrl] = useState('http://localhost:11434');
   const [ollamaModel, setOllamaModel] = useState('qwen2.5:14b');
   const [pobBuildsDir, setPobBuildsDir] = useState('');
   const [autoWatchBuilds, setAutoWatchBuilds] = useState(true);
   const [desktopKeyInput, setDesktopKeyInput] = useState('');
+  const [poeSessIdInput, setPoeSessIdInput] = useState('');
+
+  const [testingGemini, setTestingGemini] = useState(false);
+  const [geminiTestResult, setGeminiTestResult] = useState<GeminiTestResult | null>(null);
+  const [geminiModels, setGeminiModels] = useState<{ id: string; displayName: string }[]>([]);
 
   const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
@@ -52,19 +77,54 @@ export function SettingsModal({
   useEffect(() => {
     if (!isOpen || !settings) return;
     setProvider(settings.provider);
+    setGeminiModel(settings.geminiModel || 'gemini-4-hydrogen');
     setOllamaUrl(settings.ollamaUrl);
     setOllamaModel(settings.ollamaModel);
     setPobBuildsDir(settings.pobBuildsDir);
     setAutoWatchBuilds(settings.autoWatchBuilds);
     setDesktopKeyInput('');
+    setPoeSessIdInput('');
     setSaveError(null);
     setSavedNotice(false);
     setOllamaError(null);
+    setGeminiTestResult(null);
   }, [isOpen, settings]);
 
   if (!isOpen || !settings) return null;
 
   const isElectron = Boolean(settings.isElectron || window.exileForgeDesktop?.isElectron);
+
+  const handleTestGemini = async () => {
+    setTestingGemini(true);
+    setGeminiTestResult(null);
+    try {
+      const res = await fetch('/api/gemini/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          desktopGeminiApiKey: isElectron && desktopKeyInput.trim() ? desktopKeyInput.trim() : undefined,
+          geminiModel,
+        }),
+      });
+      const data = await res.json();
+      const result = data.result as GeminiTestResult;
+      setGeminiTestResult(result);
+      if (Array.isArray(result.availableModels) && result.availableModels.length > 0) {
+        setGeminiModels(result.availableModels);
+      }
+      if (result.ok && result.workingModel) {
+        setGeminiModel(result.workingModel);
+      }
+    } catch (err) {
+      setGeminiTestResult({
+        ok: false,
+        latencyMs: 0,
+        message: err instanceof Error ? err.message : 'Ошибка проверки связи с Gemini.',
+      });
+    } finally {
+      setTestingGemini(false);
+    }
+  };
 
   const handleFetchOllamaModels = async () => {
     setLoadingModels(true);
@@ -102,22 +162,29 @@ export function SettingsModal({
     }
   };
 
-  const handleSave = async (clearKey = false) => {
+  const handleSave = async (opts?: { clearGemini?: boolean; clearPoeSessId?: boolean }) => {
     setSaving(true);
     setSaveError(null);
     setSavedNotice(false);
     try {
       const payload: Record<string, unknown> = {
         provider,
+        geminiModel,
         ollamaUrl,
         ollamaModel,
         pobBuildsDir,
         autoWatchBuilds,
       };
-      if (isElectron && clearKey) {
+      if (isElectron && opts?.clearGemini) {
         payload.clearDesktopGeminiKey = true;
       } else if (isElectron && desktopKeyInput.trim()) {
         payload.desktopGeminiApiKey = desktopKeyInput.trim();
+      }
+
+      if (opts?.clearPoeSessId) {
+        payload.clearPoeSessId = true;
+      } else if (poeSessIdInput.trim()) {
+        payload.poeSessId = poeSessIdInput.trim();
       }
 
       const res = await fetch('/api/settings', {
@@ -130,6 +197,7 @@ export function SettingsModal({
         throw new Error(data.error || 'Не удалось сохранить настройки.');
       }
       setDesktopKeyInput('');
+      setPoeSessIdInput('');
       onSettingsSaved(data.settings as AppSettingsPublic);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2000);
@@ -201,13 +269,13 @@ export function SettingsModal({
             </div>
 
             {provider === 'gemini' ? (
-              <div className="border border-[#222836] bg-[#0D1017] rounded-lg p-4 space-y-3">
+              <div className="border border-[#222836] bg-[#0D1017] rounded-lg p-4 space-y-3.5">
                 <div className="text-xs text-[#A8AFBF] leading-relaxed">
-                  Облачная модель Gemini обеспечивает наилучшее знание уников, механик, тиров модов и крафта Path of Exile 1 без нагрузки на видеокарту во время игры.
+                  Облачная модель Gemini обеспечивает лучшее знание уников, механик, тиров модов и крафта Path of Exile 1 без нагрузки на видеокарту во время игры.
                 </div>
 
                 {isElectron ? (
-                  <div className="space-y-2.5 pt-1 border-t border-[#1E2430]">
+                  <div className="space-y-3 pt-2 border-t border-[#1E2430]">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="text-[#D4CFC4] font-medium">Ключ Gemini (локально в профиле Windows)</span>
                       <span
@@ -233,7 +301,7 @@ export function SettingsModal({
                         placeholder={
                           settings.hasDesktopGeminiKey
                             ? 'Введите новый ключ, чтобы заменить сохранённый...'
-                            : 'Вставьте ключ Gemini API...'
+                            : 'Вставьте ключ Gemini API (AIza...)...'
                         }
                         autoComplete="off"
                         className="flex-1 rounded-lg border border-[#283040] bg-[#0B0D11] px-3 py-2 font-mono text-xs text-[#E6E2D8] placeholder:text-[#5B6375] focus:outline-none focus:border-[#C89B54]"
@@ -242,7 +310,7 @@ export function SettingsModal({
                         <button
                           type="button"
                           disabled={saving}
-                          onClick={() => void handleSave(true)}
+                          onClick={() => void handleSave({ clearGemini: true })}
                           title="Удалить сохранённый ключ"
                           className="p-2 rounded-lg border border-[#3A2426] bg-[#1D1214] text-[#E56B6B] hover:bg-[#2A1719] transition-colors cursor-pointer"
                         >
@@ -250,17 +318,106 @@ export function SettingsModal({
                         </button>
                       )}
                     </div>
+
+                    {/* Model picker when available models are discovered or manually editable */}
+                    <div className="space-y-1.5">
+                      <label htmlFor="gemini-model" className="block text-xs text-[#949BAA]">
+                        Модель Gemini (подбирается автоматически при проверке связи)
+                      </label>
+                      {geminiModels.length > 0 ? (
+                        <select
+                          id="gemini-model"
+                          value={geminiModel}
+                          onChange={(e) => setGeminiModel(e.target.value)}
+                          className="w-full rounded-lg border border-[#283040] bg-[#0B0D11] px-3 py-2 font-mono text-xs text-[#E6E2D8] focus:outline-none focus:border-[#C89B54]"
+                        >
+                          {!geminiModels.some((m) => m.id === geminiModel) && (
+                            <option value={geminiModel}>{geminiModel}</option>
+                          )}
+                          {geminiModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.id}
+                              {m.displayName && m.displayName !== m.id ? ` · ${m.displayName}` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="gemini-model"
+                          type="text"
+                          value={geminiModel}
+                          onChange={(e) => setGeminiModel(e.target.value)}
+                          className="w-full rounded-lg border border-[#283040] bg-[#0B0D11] px-3 py-2 font-mono text-xs text-[#E6E2D8] focus:outline-none focus:border-[#C89B54]"
+                        />
+                      )}
+                    </div>
                   </div>
                 ) : (
-                  <div className="text-xs text-[#8D95A6] pt-1 border-t border-[#1E2430]">
-                    Статус: <span className="text-[#6EE7B7]">активен серверный доступ Gemini</span>. В автономной сборке <span className="font-mono text-[#D5CFC2]">ExileForge.exe</span> здесь также появляется локальное сохранение ключа.
+                  <div className="text-xs text-[#8D95A6] pt-2 border-t border-[#1E2430]">
+                    Статус: <span className="text-[#6EE7B7]">активен серверный доступ Gemini</span> (модель <span className="font-mono text-[#D5CFC2]">{geminiModel}</span>).
                   </div>
                 )}
+
+                {/* Connection Test Button + Diagnostic Output */}
+                <div className="pt-2 border-t border-[#1E2430] space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[11px] text-[#848B9B]">
+                      Проверит ключ, регион и подберёт рабочую модель Gemini
+                    </span>
+                    <button
+                      type="button"
+                      disabled={testingGemini}
+                      onClick={() => void handleTestGemini()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#2F3748] bg-[#161B25] hover:border-[#C89B54] text-xs font-medium text-[#E6E2D8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {testingGemini ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C89B54]" />
+                      ) : (
+                        <Wifi className="w-3.5 h-3.5 text-[#C89B54]" />
+                      )}
+                      <span>{testingGemini ? 'Проверка...' : 'Проверить связь'}</span>
+                    </button>
+                  </div>
+
+                  {geminiTestResult && (
+                    <div
+                      className={`p-3 rounded-lg border text-xs space-y-1 ${
+                        geminiTestResult.ok
+                          ? 'border-[#25543E] bg-[#102219] text-[#A2E8C4]'
+                          : 'border-[#7F2D2D] bg-[#241214] text-[#F3B1B1]'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        {geminiTestResult.ok ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#52D69A]" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#E56B6B]" />
+                        )}
+                        <div className="space-y-1 min-w-0">
+                          <div className="leading-relaxed">{geminiTestResult.message}</div>
+                          {geminiTestResult.ok && (
+                            <div className="text-[11px] font-mono tabular-nums text-[#7BC7A1]">
+                              Ответ за {geminiTestResult.latencyMs} мс
+                              {geminiTestResult.availableModels?.length
+                                ? ` · Доступно моделей: ${geminiTestResult.availableModels.length} — нажмите «Сохранить»`
+                                : ''}
+                            </div>
+                          )}
+                          {!geminiTestResult.ok && geminiTestResult.rawDetail && (
+                            <div className="text-[11px] font-mono text-[#D98E8E] break-all">
+                              {geminiTestResult.rawDetail}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="border border-[#222836] bg-[#0D1017] rounded-lg p-4 space-y-3.5">
                 <div className="text-xs text-[#A8AFBF] leading-relaxed">
-                  Полностью автономный ИИ на твоём ПК через <span className="text-[#EFE9DC] font-medium">Ollama</span> (без интернета и API-ключей). Для PoE 1 лучше использовать модели от 14B (например, <span className="font-mono text-[#D9AD66]">qwen2.5:14b</span> или <span className="font-mono text-[#D9AD66]">gemma3:12b</span>).
+                  Полностью автономный ИИ на твоём ПК через <span className="text-[#EFE9DC] font-medium">Ollama</span> (без интернета, VPN и API-ключей). Для PoE 1 лучше использовать модели от 14B (например, <span className="font-mono text-[#D9AD66]">qwen2.5:14b</span> или <span className="font-mono text-[#D9AD66]">gemma3:12b</span>).
                 </div>
 
                 <div className="space-y-1.5">
@@ -387,6 +544,180 @@ export function SettingsModal({
             </label>
           </section>
 
+          {/* PoE 1 Knowledge Base Section (PoB GitHub + RePoE) */}
+          <section className="space-y-3.5 pt-4 border-t border-[#1E2430]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#EFE9DC] flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#C89B54]" />
+                <span>3. База знаний PoE 1 (PoB GitHub + RePoE)</span>
+              </h3>
+              <button
+                type="button"
+                disabled={checkingGameData}
+                onClick={() => void onSyncGameData(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2F3748] bg-[#161B25] hover:border-[#C89B54] text-xs font-medium text-[#E6E2D8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {checkingGameData ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C89B54]" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-[#C89B54]" />
+                )}
+                <span>{checkingGameData ? 'Проверка...' : 'Проверить и обновить'}</span>
+              </button>
+            </div>
+
+            <p className="text-[11px] text-[#8D95A6] leading-relaxed">
+              При каждом запуске ExileForge автоматически сверяет версии дерева талантов на GitHub
+              Path of Building и данных патча на RePoE, кэширует их локально и передаёт ИИ актуальные
+              статы нодов, камней и крафта.
+            </p>
+
+            {gameDataStatus ? (
+              <div className="space-y-2.5">
+                <div
+                  className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                    gameDataStatus.overallStatus === 'error'
+                      ? 'border-[#7F2D2D] bg-[#241214] text-[#F3B1B1]'
+                      : gameDataStatus.overallStatus === 'cached_offline'
+                        ? 'border-[#614A1E] bg-[#211A0E] text-[#F2D399]'
+                        : 'border-[#25543E] bg-[#102219] text-[#A2E8C4]'
+                  }`}
+                >
+                  {gameDataStatus.overallStatus === 'error' ? (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#E56B6B]" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#52D69A]" />
+                  )}
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="leading-relaxed">{gameDataStatus.summaryMessage}</div>
+                    <div className="text-[11px] font-mono tabular-nums opacity-80">
+                      Проверено:{' '}
+                      {new Date(gameDataStatus.checkedAt).toLocaleTimeString('ru-RU', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })}{' '}
+                      · {gameDataStatus.latencyMs} мс
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="border border-[#202634] bg-[#0D1017] rounded-lg p-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[#EFE9DC]">GitHub PoB (Дерево)</span>
+                      <span className="font-mono text-[#D9AD66]">{gameDataStatus.pob.version}</span>
+                    </div>
+                    <div className="text-[11px] text-[#8E96A6]">
+                      {gameDataStatus.pob.itemCountLabel}
+                    </div>
+                    {gameDataStatus.pob.cachedTreeVersions.length > 0 && (
+                      <div className="text-[11px] text-[#6F788A] font-mono">
+                        В кэше: {gameDataStatus.pob.cachedTreeVersions.join(', ')}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border border-[#202634] bg-[#0D1017] rounded-lg p-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[#EFE9DC]">RePoE (Полная база крафта)</span>
+                      <span className="font-mono text-[#D9AD66]">
+                        {gameDataStatus.repoe.version}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#8E96A6]">
+                      {gameDataStatus.repoe.itemCountLabel}
+                    </div>
+                    <div className="text-[11px] text-[#6F788A] font-mono leading-relaxed">
+                      Станок: {gameDataStatus.repoe.benchOptionsCount} · Эссенций:{' '}
+                      {gameDataStatus.repoe.essencesCount} · Камней:{' '}
+                      {gameDataStatus.repoe.gemsCount} · Кластеры:{' '}
+                      {gameDataStatus.repoe.clusterNotablesCount}
+                    </div>
+                  </div>
+                </div>
+
+                {economyStatus && (
+                  <div className="border border-[#202634] bg-[#0D1017] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-[#EFE9DC]">
+                        poe.ninja (Цены валюты · {economyStatus.league})
+                      </div>
+                      <div className="text-[11px] text-[#8E96A6]">
+                        {economyStatus.ok
+                          ? `1 Divine = ${economyStatus.divineChaosRate} Chaos · ${economyStatus.currencyCount} позиций (подставляется в Крафт)`
+                          : economyStatus.summaryMessage}
+                      </div>
+                    </div>
+                    <span
+                      className={`font-mono text-[11px] ${
+                        economyStatus.ok ? 'text-[#6EE7B7]' : 'text-[#E56B6B]'
+                      }`}
+                    >
+                      {economyStatus.ok ? 'OK' : 'Ошибка'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="p-3 rounded-lg border border-[#222836] bg-[#0D1017] text-xs text-[#8D95A6] flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C89B54]" />
+                <span>Идёт проверка актуальности баз GitHub PoB и RePoE...</span>
+              </div>
+            )}
+          </section>
+
+          {/* PoE Trade POESESSID Section */}
+          <section className="space-y-3 pt-4 border-t border-[#1E2430]">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#EFE9DC] flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#C89B54]" />
+                <span>4. Авторизация PoE Trade (POESESSID, опционально)</span>
+              </h3>
+              <span
+                className={`text-xs ${
+                  settings.hasPoeSessId ? 'text-[#6EE7B7]' : 'text-[#848B9B]'
+                }`}
+              >
+                {settings.hasPoeSessId ? 'Сохранён локально' : 'Не задан'}
+              </span>
+            </div>
+
+            <p className="text-[11px] text-[#8D95A6] leading-relaxed">
+              Нужен только для загрузки живых лотов прямо внутри вкладки «Улучшения с рынка» в
+              локальном <span className="font-mono text-[#D5CFC2]">ExileForge.exe</span> (включая
+              режим Instant Buyout). Кнопка «Открыть на PoE Trade (с весами)» работает и без него.
+              Хранится только на вашем ПК и отправляется исключительно на{' '}
+              <span className="font-mono text-[#D5CFC2]">pathofexile.com</span>.
+            </p>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                value={poeSessIdInput}
+                onChange={(e) => setPoeSessIdInput(e.target.value)}
+                placeholder={
+                  settings.hasPoeSessId
+                    ? 'Вставьте новый POESESSID, чтобы заменить сохранённый...'
+                    : 'Вставьте cookie POESESSID с сайта pathofexile.com (F12 → Application → Cookies)...'
+                }
+                autoComplete="off"
+                className="flex-1 rounded-lg border border-[#283040] bg-[#0B0D11] px-3 py-2 font-mono text-xs text-[#E6E2D8] placeholder:text-[#5B6375] focus:outline-none focus:border-[#C89B54]"
+              />
+              {settings.hasPoeSessId && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSave({ clearPoeSessId: true })}
+                  title="Удалить сохранённый POESESSID"
+                  className="p-2 rounded-lg border border-[#3A2426] bg-[#1D1214] text-[#E56B6B] hover:bg-[#2A1719] transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </section>
+
           {saveError && (
             <div
               role="alert"
@@ -419,7 +750,7 @@ export function SettingsModal({
             <button
               type="button"
               disabled={saving}
-              onClick={() => void handleSave(false)}
+              onClick={() => void handleSave()}
               className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-[#C89B54] hover:bg-[#D8AD67] disabled:opacity-50 text-[#0E1014] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}

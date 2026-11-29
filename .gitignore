@@ -1,10 +1,31 @@
+# Dependencies & build outputs
 node_modules/
 build/
 dist/
 dist-electron/
 release/
 coverage/
-.DS_Store
-*.log
-.env*
+
+# Environment variables & local secrets (NEVER commit!)
+.env
+.env.*
+*.env
 !.env.example
+gemini-key.dat
+poe-sessid.dat
+settings.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local PoB/RePoE/Economy cache
+.exileforge-cache/
+
+# Logs, OS & IDE files
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

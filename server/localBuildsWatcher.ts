@@ -5,8 +5,8 @@ import type { LocalBuildFile, ParsedBuild } from '../src/types/pob.ts';
 import { parsePoBXml } from './pobParser.ts';
 
 const MAX_XML_BYTES = 5 * 1024 * 1024;
-const MAX_SCAN_DEPTH = 2;
-const MAX_FILES = 200;
+const MAX_SCAN_DEPTH = 4;
+const MAX_FILES = 400;
 
 function scanXmlFiles(
   rootDir: string,

@@ -7,6 +7,8 @@ import type {
   ParsedBuild,
 } from '../src/types/pob.ts';
 import { validateOllamaUrl } from './desktopConfig.ts';
+import { getLivePricesContextForCrafting } from './economyService.ts';
+import { getRePoECraftingContextForSlot } from './gameDataService.ts';
 import { POE_COACH_RULES } from './geminiService.ts';
 import { buildContextForAI } from './pobParser.ts';
 
@@ -192,22 +194,41 @@ export async function craftPoBItemWithOllama(
     build.flasks.find((i) => i.slot === slot) ||
     build.jewels.find((i) => i.slot === slot);
 
-  const prompt = `${buildContext}
+  const repoeCraftHint = getRePoECraftingContextForSlot(slot, build, currentItem?.baseType);
+  const livePricesHint = getLivePricesContextForCrafting();
 
-=== ЗАПРОС НА ПРЕДМЕТ ДЛЯ POB ===
+  const prompt = `${buildContext}
+${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePricesHint}\n` : ''}
+=== ЗАПРОС НА ПОДРОБНЫЙ КРАФТ ПРЕДМЕТА ДЛЯ POB ===
 Целевой слот: ${slot}
 Текущий предмет: ${currentItem ? `${currentItem.name} (${currentItem.baseType})` : 'Пусто'}
 Бюджет: ${budget}
 Пожелания: ${requirements || 'Максимально эффективный апгрейд'}
 
+РАСПИШИ КРАФТ МАКСИМАЛЬНО ПОДРОБНО (5–7 развёрнутых шагов), с указанием точной валюты, количества попыток и примерных шансов по весам RePoE!
 Верни СТРОГО валидный JSON:
 {
   "itemTitle": "Название предмета и базы",
   "slot": "${slot}",
-  "estimatedCost": "Оценка стоимости",
-  "pobCustomItem": "Rarity: RARE\\nName\\nBase\\nItem Level: 84\\nImplicits: 0\\n...",
-  "whyUpgrade": "Почему эта вещь лучше текущей",
-  "craftingSteps": ["шаг 1", "шаг 2"],
+  "estimatedCost": "Итоговая оценка стоимости (диапазон в Chaos/Divine)",
+  "baseRecommendation": "Точная база из RePoE, минимальный ilvl, нужен ли Fractured-мод и почему",
+  "overallSuccessOdds": "Среднее количество попыток, на каком шаге главный рандом и риски",
+  "pobCustomItem": "Rarity: RARE\\nName\\nBase\\nItem Level: 86\\nImplicits: 0\\n...",
+  "whyUpgrade": "Подробно почему эта вещь лучше текущей",
+  "currencyShoppingList": [
+    { "currency": "Deafening Essence of ...", "quantity": "15–25 шт.", "estimatedCost": "~80–120 Chaos", "purpose": "Ролл базовых префиксов/суффиксов" }
+  ],
+  "detailedSteps": [
+    {
+      "stepNumber": 1,
+      "title": "Заголовок шага",
+      "instruction": "Подробная инструкция (3–5 предложений): что нажимать, какие моды и тиры ловить, какие слоты держать открытыми",
+      "currencyNeeded": "Какая валюта и сколько нужно на этот шаг",
+      "estimatedOdds": "Примерный шанс и число попыток по весам RePoE (~% / 1 из N)",
+      "warningOrTip": "Что делать при неудаче (если забились префиксы/суффиксы)"
+    }
+  ],
+  "craftingSteps": ["краткий шаг 1", "краткий шаг 2"],
   "tradeSearchFilters": ["фильтр 1", "фильтр 2"]
 }`;
 
@@ -222,8 +243,30 @@ export async function craftPoBItemWithOllama(
     itemTitle: String(raw.itemTitle || `Предмет для ${slot}`),
     slot: String(raw.slot || slot),
     estimatedCost: String(raw.estimatedCost || budget),
+    baseRecommendation:
+      typeof raw.baseRecommendation === 'string' ? raw.baseRecommendation : undefined,
+    overallSuccessOdds:
+      typeof raw.overallSuccessOdds === 'string' ? raw.overallSuccessOdds : undefined,
     pobCustomItem: String(raw.pobCustomItem || ''),
     whyUpgrade: String(raw.whyUpgrade || ''),
+    currencyShoppingList: Array.isArray(raw.currencyShoppingList)
+      ? raw.currencyShoppingList.map((c) => ({
+          currency: String(c?.currency || ''),
+          quantity: String(c?.quantity || ''),
+          estimatedCost: String(c?.estimatedCost || ''),
+          purpose: String(c?.purpose || ''),
+        }))
+      : undefined,
+    detailedSteps: Array.isArray(raw.detailedSteps)
+      ? raw.detailedSteps.map((s, idx) => ({
+          stepNumber: Number(s?.stepNumber || idx + 1),
+          title: String(s?.title || `Шаг ${idx + 1}`),
+          instruction: String(s?.instruction || ''),
+          currencyNeeded: String(s?.currencyNeeded || ''),
+          estimatedOdds: String(s?.estimatedOdds || ''),
+          warningOrTip: typeof s?.warningOrTip === 'string' ? s.warningOrTip : undefined,
+        }))
+      : undefined,
     craftingSteps: Array.isArray(raw.craftingSteps) ? raw.craftingSteps.map((s) => String(s)) : [],
     tradeSearchFilters: Array.isArray(raw.tradeSearchFilters)
       ? raw.tradeSearchFilters.map((f) => String(f))
@@ -240,11 +283,17 @@ export async function streamBuildChatWithOllama(
 ): Promise<void> {
   const origin = validateOllamaUrl(ollamaUrl);
   const buildContext = buildContextForAI(build);
+  const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
+  const isCraftQuery = /крафт|скрафт|craft|essence|эссенц|фоссил|fossil|harvest|харвест|ilvl/i.test(
+    lastUserMsg
+  );
+  const repoeCraftHint = isCraftQuery ? getRePoECraftingContextForSlot('Body Armour', build) : '';
+  const livePricesHint = getLivePricesContextForCrafting();
 
   const systemInstruction = `${POE_COACH_RULES}
 
 Ниже полные данные активного билда игрока из Path of Building:
-${buildContext}`;
+${buildContext}${repoeCraftHint ? `\n\n${repoeCraftHint}` : ''}${livePricesHint ? `\n\n${livePricesHint}` : ''}`;
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');

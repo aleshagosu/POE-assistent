@@ -139,8 +139,12 @@ export function OverviewTab({ build, audit, onAuditUpdate, onJumpToCraft }: Over
               </span>
             )}
           </div>
-          <div className="mt-1 text-xs text-[#848B9B] font-mono tabular-nums">
-            Suppress: {Math.round(s.spellSuppression)}% · Block: {Math.round(s.blockChance)}%
+          <div
+            className="mt-1 text-xs text-[#848B9B] font-mono tabular-nums"
+            title="Подавление чар · Блок атак / Блок чар"
+          >
+            Suppress: {Math.round(s.spellSuppression)}% · Block: {Math.round(s.blockChance)}% /{' '}
+            {Math.round(s.spellBlockChance)}%
           </div>
         </div>
       </section>

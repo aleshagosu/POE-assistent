@@ -1,19 +1,28 @@
 import { useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { ParsedBuild, ParsedItem } from '../types/pob';
+import { buildImpactContext, estimateItemImpact } from '../utils/impactEstimator';
 import { PoBItemCard } from './PoBItemCard';
 
 interface EquipmentTabProps {
   build: ParsedBuild;
   onUpgradeItem: (slot: string, item?: ParsedItem) => void;
+  onFindMarket: (slot: string, item?: ParsedItem) => void;
   onDiscussItem: (item: ParsedItem) => void;
 }
 
 type FilterCategory = 'all' | 'gear' | 'flasks' | 'jewels';
 
-export function EquipmentTab({ build, onUpgradeItem, onDiscussItem }: EquipmentTabProps) {
+export function EquipmentTab({
+  build,
+  onUpgradeItem,
+  onFindMarket,
+  onDiscussItem,
+}: EquipmentTabProps) {
   const [category, setCategory] = useState<FilterCategory>('all');
   const [query, setQuery] = useState('');
+
+  const impactCtx = useMemo(() => buildImpactContext(build), [build]);
 
   const items = useMemo(() => {
     let pool: ParsedItem[] = [];
@@ -101,7 +110,9 @@ export function EquipmentTab({ build, onUpgradeItem, onDiscussItem }: EquipmentT
             <PoBItemCard
               key={`${item.slot}-${item.id}`}
               item={item}
+              impact={estimateItemImpact(item, impactCtx)}
               onUpgradeClick={onUpgradeItem}
+              onFindMarketClick={onFindMarket}
               onDiscussClick={onDiscussItem}
             />
           ))}

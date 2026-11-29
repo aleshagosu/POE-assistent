@@ -5,6 +5,7 @@ import type { AiProvider, AppSettingsPublic } from '../src/types/pob.ts';
 
 interface PersistedSettings {
   provider: AiProvider;
+  geminiModel: string;
   ollamaUrl: string;
   ollamaModel: string;
   pobBuildsDir: string;
@@ -68,6 +69,7 @@ export function validateOllamaUrl(rawUrl: string): string {
 
 let currentSettings: PersistedSettings = {
   provider: 'gemini',
+  geminiModel: 'gemini-4-hydrogen',
   ollamaUrl: 'http://localhost:11434',
   ollamaModel: 'qwen2.5:14b',
   pobBuildsDir: detectDefaultPoBBuildsDir(),
@@ -75,6 +77,7 @@ let currentSettings: PersistedSettings = {
 };
 
 let desktopGeminiKeyMemory: string | null = null;
+let poeSessIdMemory: string | null = null;
 
 function getSettingsFilePath(): string | null {
   const dataDir = getUserDataDir();
@@ -89,6 +92,12 @@ function getDesktopSecretPath(): string | null {
   return path.join(dataDir, 'gemini-key.dat');
 }
 
+function getPoeSessIdPath(): string | null {
+  const dataDir = getUserDataDir();
+  if (!dataDir) return null;
+  return path.join(dataDir, 'poe-sessid.dat');
+}
+
 export function loadDesktopSettingsFromDisk(): void {
   const settingsPath = getSettingsFilePath();
   if (settingsPath && fs.existsSync(settingsPath)) {
@@ -96,6 +105,9 @@ export function loadDesktopSettingsFromDisk(): void {
       const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Partial<PersistedSettings>;
       if (raw.provider === 'gemini' || raw.provider === 'ollama') {
         currentSettings.provider = raw.provider;
+      }
+      if (typeof raw.geminiModel === 'string' && raw.geminiModel.trim()) {
+        currentSettings.geminiModel = raw.geminiModel.trim().slice(0, 100);
       }
       if (typeof raw.ollamaUrl === 'string' && raw.ollamaUrl.trim()) {
         try {
@@ -127,6 +139,16 @@ export function loadDesktopSettingsFromDisk(): void {
       desktopGeminiKeyMemory = null;
     }
   }
+
+  const poeSessPath = getPoeSessIdPath();
+  if (poeSessPath && fs.existsSync(poeSessPath)) {
+    try {
+      const val = fs.readFileSync(poeSessPath, 'utf8').trim();
+      poeSessIdMemory = val || null;
+    } catch {
+      poeSessIdMemory = null;
+    }
+  }
 }
 
 function saveDesktopSettingsToDisk(): void {
@@ -148,9 +170,16 @@ export function getActiveGeminiApiKey(): string | undefined {
   return envKey || undefined;
 }
 
+export function getActivePoeSessId(): string | undefined {
+  if (poeSessIdMemory) return poeSessIdMemory;
+  const envSess = process.env.POE_SESSID?.trim();
+  return envSess || undefined;
+}
+
 export function getPublicSettings(): AppSettingsPublic {
   return {
     provider: currentSettings.provider,
+    geminiModel: currentSettings.geminiModel,
     ollamaUrl: currentSettings.ollamaUrl,
     ollamaModel: currentSettings.ollamaModel,
     pobBuildsDir: currentSettings.pobBuildsDir,
@@ -158,6 +187,7 @@ export function getPublicSettings(): AppSettingsPublic {
     isElectron: isElectronRuntime(),
     hasServerGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
     hasDesktopGeminiKey: Boolean(desktopGeminiKeyMemory),
+    hasPoeSessId: Boolean(getActivePoeSessId()),
   };
 }
 
@@ -167,17 +197,24 @@ export function getRuntimeSettings(): PersistedSettings {
 
 export interface UpdateSettingsInput {
   provider?: AiProvider;
+  geminiModel?: string;
   ollamaUrl?: string;
   ollamaModel?: string;
   pobBuildsDir?: string;
   autoWatchBuilds?: boolean;
   desktopGeminiApiKey?: string;
   clearDesktopGeminiKey?: boolean;
+  poeSessId?: string;
+  clearPoeSessId?: boolean;
 }
 
 export function updateRuntimeSettings(input: UpdateSettingsInput): AppSettingsPublic {
   if (input.provider === 'gemini' || input.provider === 'ollama') {
     currentSettings.provider = input.provider;
+  }
+
+  if (typeof input.geminiModel === 'string' && input.geminiModel.trim()) {
+    currentSettings.geminiModel = input.geminiModel.trim().slice(0, 100);
   }
 
   if (typeof input.ollamaUrl === 'string' && input.ollamaUrl.trim()) {
@@ -209,15 +246,45 @@ export function updateRuntimeSettings(input: UpdateSettingsInput): AppSettingsPu
         }
       }
     } else if (typeof input.desktopGeminiApiKey === 'string' && input.desktopGeminiApiKey.trim()) {
-      const cleanedKey = input.desktopGeminiApiKey.trim();
-      desktopGeminiKeyMemory = cleanedKey;
-      if (secretPath) {
-        try {
-          fs.mkdirSync(path.dirname(secretPath), { recursive: true });
-          fs.writeFileSync(secretPath, cleanedKey, { encoding: 'utf8', mode: 0o600 });
-        } catch {
-          // Ignore write failure
+      // Strip any accidental spaces, tabs, newlines, or BOM copied with the key
+      const cleanedKey = input.desktopGeminiApiKey.replace(/[\uFEFF\s]+/g, '');
+      if (cleanedKey) {
+        desktopGeminiKeyMemory = cleanedKey;
+        if (secretPath) {
+          try {
+            fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+            fs.writeFileSync(secretPath, cleanedKey, { encoding: 'utf8', mode: 0o600 });
+          } catch {
+            // Ignore write failure
+          }
         }
+      }
+    }
+  }
+
+  // Optional local POESESSID for direct pathofexile.com/api/trade requests
+  const poeSessPath = getPoeSessIdPath();
+  if (input.clearPoeSessId) {
+    poeSessIdMemory = null;
+    if (poeSessPath && fs.existsSync(poeSessPath)) {
+      try {
+        fs.unlinkSync(poeSessPath);
+      } catch {
+        // Ignore unlink error
+      }
+    }
+  } else if (typeof input.poeSessId === 'string' && input.poeSessId.trim()) {
+    const cleaned = input.poeSessId.replace(/[\uFEFF\s;]+/g, '');
+    if (!/^[A-Za-z0-9_-]{12,128}$/.test(cleaned)) {
+      throw new Error('Некорректный формат POESESSID (ожидается строка из букв и цифр длиной 12–128 символов).');
+    }
+    poeSessIdMemory = cleaned;
+    if (poeSessPath) {
+      try {
+        fs.mkdirSync(path.dirname(poeSessPath), { recursive: true });
+        fs.writeFileSync(poeSessPath, cleaned, { encoding: 'utf8', mode: 0o600 });
+      } catch {
+        // Ignore write failure
       }
     }
   }
