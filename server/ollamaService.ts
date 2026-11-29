@@ -11,6 +11,10 @@ import { getLivePricesContextForCrafting } from './economyService.ts';
 import { getRePoECraftingContextForSlot } from './gameDataService.ts';
 import { POE_COACH_RULES } from './geminiService.ts';
 import { buildContextForAI } from './pobParser.ts';
+import {
+  formatPastedReferenceForPrompt,
+  parsePastedReferenceItem,
+} from '../src/utils/pastedItemParser.ts';
 
 interface OllamaTagEntry {
   name?: string;
@@ -194,18 +198,25 @@ export async function craftPoBItemWithOllama(
     build.flasks.find((i) => i.slot === slot) ||
     build.jewels.find((i) => i.slot === slot);
 
-  const repoeCraftHint = getRePoECraftingContextForSlot(slot, build, currentItem?.baseType);
+  const pastedRef = parsePastedReferenceItem(requirements);
+  const repoeCraftHint = getRePoECraftingContextForSlot(
+    slot,
+    build,
+    pastedRef?.baseType || currentItem?.baseType
+  );
   const livePricesHint = getLivePricesContextForCrafting();
+  const pastedRefBlock = pastedRef ? `\n${formatPastedReferenceForPrompt(pastedRef)}\n` : '';
 
   const prompt = `${buildContext}
-${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePricesHint}\n` : ''}
+${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePricesHint}\n` : ''}${pastedRefBlock}
 === ЗАПРОС НА ПОДРОБНЫЙ КРАФТ ПРЕДМЕТА ДЛЯ POB ===
 Целевой слот: ${slot}
 Текущий предмет: ${currentItem ? `${currentItem.name} (${currentItem.baseType})` : 'Пусто'}
 Бюджет: ${budget}
-Пожелания: ${requirements || 'Максимально эффективный апгрейд'}
+Пожелания: ${pastedRef ? (pastedRef.extraNotes || 'Скрафтить предмет именно со статами с вставленного образца') : (requirements || 'Максимально эффективный апгрейд')}
 
-РАСПИШИ КРАФТ МАКСИМАЛЬНО ПОДРОБНО (5–7 развёрнутых шагов), с указанием точной валюты, количества попыток и примерных шансов по весам RePoE!
+${pastedRef ? `ОБЯЗАТЕЛЬНО: Игрок вставил конкретный предмет-образец (${pastedRef.baseType}). Построй план крафта и pobCustomItem ИМЕННО под базу и ВСЕ нужные статы с этого образца!\n` : ''}РАСПИШИ КРАФТ МАКСИМАЛЬНО ПОДРОБНО НА РУССКОМ ЯЗЫКЕ (5–7 развёрнутых шагов), с указанием точной валюты, количества попыток и примерных шансов по весам RePoE!
+ВАЖНО: ВСЕ текстовые поля JSON (baseRecommendation, overallSuccessOdds, detailedSteps, whyUpgrade, currencyShoppingList, craftingSteps, tradeSearchFilters) пиши СТРОГО НА РУССКОМ ЯЗЫКЕ. На английском — ТОЛЬКО поле pobCustomItem и сами игровые названия баз/валюты/модов PoE 1.
 Верни СТРОГО валидный JSON:
 {
   "itemTitle": "Название предмета и базы",

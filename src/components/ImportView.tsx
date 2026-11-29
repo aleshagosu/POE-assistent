@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { AlertCircle, ArrowRight, FileCode2, Link2, Loader2, Upload } from 'lucide-react';
 import type { ParsedBuild, SampleBuildMeta } from '../types/pob';
+import { parseJsonSafely } from '../utils/api';
 
 const HERO_BACKDROP_URL = '/src/assets/images/exile_forge_altar_1795899427078.jpg';
 
@@ -35,11 +36,11 @@ export function ImportView({ samples, onBuildLoaded, onCancel }: ImportViewProps
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Не удалось разобрать билд.');
-      }
-      onBuildLoaded(data.build as ParsedBuild);
+      const data = await parseJsonSafely<{ build: ParsedBuild }>(
+        res,
+        'Не удалось разобрать билд'
+      );
+      onBuildLoaded(data.build);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка загрузки билда.');
     } finally {
@@ -57,11 +58,11 @@ export function ImportView({ samples, onBuildLoaded, onCancel }: ImportViewProps
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ xml, fileName: file.name }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Не удалось прочитать XML-файл.');
-      }
-      onBuildLoaded(data.build as ParsedBuild);
+      const data = await parseJsonSafely<{ build: ParsedBuild }>(
+        res,
+        'Не удалось прочитать XML-файл'
+      );
+      onBuildLoaded(data.build);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка чтения файла.');
     } finally {
@@ -78,11 +79,11 @@ export function ImportView({ samples, onBuildLoaded, onCancel }: ImportViewProps
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sampleId }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Не удалось загрузить демо-билд.');
-      }
-      onBuildLoaded(data.build as ParsedBuild);
+      const data = await parseJsonSafely<{ build: ParsedBuild }>(
+        res,
+        'Не удалось загрузить демо-билд'
+      );
+      onBuildLoaded(data.build);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка загрузки примера.');
     } finally {

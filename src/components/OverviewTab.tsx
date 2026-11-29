@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { AiAuditResult, ParsedBuild } from '../types/pob';
+import { postAiWithKeepalive } from '../utils/api';
 import { formatDps, formatNumber } from '../utils/formatters';
 import { PoBItemCard } from './PoBItemCard';
 
@@ -39,16 +40,15 @@ export function OverviewTab({ build, audit, onAuditUpdate, onJumpToCraft }: Over
     setLoadingAudit(true);
     setAuditError(null);
     try {
-      const res = await fetch('/api/ai/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ build, budget, goal }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Не удалось провести ИИ-аудит.');
+      const data = await postAiWithKeepalive<{ audit?: AiAuditResult }>(
+        '/api/ai/analyze',
+        { build, budget, goal },
+        'Не удалось провести ИИ-аудит билда'
+      );
+      if (!data.audit) {
+        throw new Error('Сервер вернул пустой результат аудита.');
       }
-      onAuditUpdate(data.audit as AiAuditResult);
+      onAuditUpdate(data.audit);
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Ошибка ИИ-аудита.');
     } finally {

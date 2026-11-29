@@ -200,7 +200,7 @@ export async function startExileForgeServer(
     });
 
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, isElectron: process.env.EXILEFORGE_ELECTRON === '1' });
@@ -546,47 +546,107 @@ export async function startExileForgeServer(
     }
   });
 
+  // Helper: supports both standard JSON responses and SSE keepalive streams
+  // so reverse proxies / gateways never time out with HTML 504 pages on long AI runs.
+  async function runWithOptionalSseKeepalive<T>(
+    req: express.Request,
+    res: express.Response,
+    work: () => Promise<T>,
+    wrapSuccess: (value: T) => Record<string, unknown>
+  ): Promise<void> {
+    const wantsSse =
+      typeof req.headers.accept === 'string' &&
+      req.headers.accept.toLowerCase().includes('text/event-stream');
+
+    if (!wantsSse) {
+      try {
+        const value = await work();
+        res.json(wrapSuccess(value));
+      } catch (err) {
+        const mapped = mapAiError(err);
+        res.status(mapped.status).json({ error: mapped.error });
+      }
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write(': connected\n\n');
+
+    let closed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 3500);
+
+    try {
+      const value = await work();
+      if (!closed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify(wrapSuccess(value))}\n\n`);
+        res.end();
+      }
+    } catch (err) {
+      if (!closed && !res.writableEnded) {
+        const mapped = mapAiError(err);
+        res.write(`data: ${JSON.stringify({ error: mapped.error, status: mapped.status })}\n\n`);
+        res.end();
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
   // AI routes (dispatched dynamically to Gemini API or local Ollama)
   app.post('/api/ai/analyze', async (req, res) => {
-    try {
-      const build = req.body?.build as ParsedBuild | undefined;
-      const budget = typeof req.body?.budget === 'string' ? req.body.budget.slice(0, 120) : '5–10 Divine Orbs';
-      const goal = typeof req.body?.goal === 'string' ? req.body.goal.slice(0, 160) : 'Комфортные T16 карты и боссы';
+    const build = req.body?.build as ParsedBuild | undefined;
+    const budget = typeof req.body?.budget === 'string' ? req.body.budget.slice(0, 120) : '5–10 Divine Orbs';
+    const goal = typeof req.body?.goal === 'string' ? req.body.goal.slice(0, 160) : 'Комфортные T16 карты и боссы';
 
-      if (!build || typeof build !== 'object' || !build.stats) {
-        res.status(400).json({ error: 'Не переданы данные билда для анализа.' });
-        return;
-      }
-
-      const settings = getRuntimeSettings();
-      const audit =
-        settings.provider === 'ollama'
-          ? await analyzeBuildWithOllama(build, budget, goal, settings.ollamaUrl, settings.ollamaModel)
-          : await analyzeBuildWithAI(build, budget, goal);
-
-      res.json({ audit });
-    } catch (err) {
-      const mapped = mapAiError(err);
-      res.status(mapped.status).json({ error: mapped.error });
+    if (!build || typeof build !== 'object' || !build.stats) {
+      res.status(400).json({ error: 'Не переданы данные билда для анализа.' });
+      return;
     }
+
+    const settings = getRuntimeSettings();
+    await runWithOptionalSseKeepalive(
+      req,
+      res,
+      () =>
+        settings.provider === 'ollama'
+          ? analyzeBuildWithOllama(build, budget, goal, settings.ollamaUrl, settings.ollamaModel)
+          : analyzeBuildWithAI(build, budget, goal),
+      (audit) => ({ audit })
+    );
   });
 
   app.post('/api/ai/craft-item', async (req, res) => {
-    try {
-      const build = req.body?.build as ParsedBuild | undefined;
-      const slot = typeof req.body?.slot === 'string' ? req.body.slot.slice(0, 64) : 'Ring 2';
-      const budget = typeof req.body?.budget === 'string' ? req.body.budget.slice(0, 120) : '2–5 Divine Orbs';
-      const requirements = typeof req.body?.requirements === 'string' ? req.body.requirements.slice(0, 500) : '';
+    const build = req.body?.build as ParsedBuild | undefined;
+    const slot = typeof req.body?.slot === 'string' ? req.body.slot.slice(0, 64) : 'Ring 2';
+    const budget = typeof req.body?.budget === 'string' ? req.body.budget.slice(0, 120) : '2–5 Divine Orbs';
+    const requirements = typeof req.body?.requirements === 'string' ? req.body.requirements.slice(0, 4000) : '';
 
-      if (!build || typeof build !== 'object' || !build.stats) {
-        res.status(400).json({ error: 'Сначала загрузите билд.' });
-        return;
-      }
+    if (!build || typeof build !== 'object' || !build.stats) {
+      res.status(400).json({ error: 'Сначала загрузите билд.' });
+      return;
+    }
 
-      const settings = getRuntimeSettings();
-      const result =
+    const settings = getRuntimeSettings();
+    await runWithOptionalSseKeepalive(
+      req,
+      res,
+      () =>
         settings.provider === 'ollama'
-          ? await craftPoBItemWithOllama(
+          ? craftPoBItemWithOllama(
               build,
               slot,
               budget,
@@ -594,13 +654,9 @@ export async function startExileForgeServer(
               settings.ollamaUrl,
               settings.ollamaModel
             )
-          : await craftPoBItemWithAI(build, slot, budget, requirements);
-
-      res.json({ result });
-    } catch (err) {
-      const mapped = mapAiError(err);
-      res.status(mapped.status).json({ error: mapped.error });
-    }
+          : craftPoBItemWithAI(build, slot, budget, requirements),
+      (result) => ({ result })
+    );
   });
 
   app.post('/api/ai/chat', async (req, res) => {
@@ -644,6 +700,49 @@ export async function startExileForgeServer(
       await streamBuildChat(build, sanitizedMessages, res);
     }
   });
+
+  // Ensure unmatched /api/* endpoints and Express body-parser/runtime errors
+  // always return JSON instead of HTML <!DOCTYPE html> pages.
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API-маршрут не найден.' });
+  });
+
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const errObj = err as {
+        status?: number;
+        statusCode?: number;
+        type?: string;
+        message?: string;
+      };
+      if (errObj?.type === 'entity.too.large') {
+        res.status(413).json({
+          error: 'Данные билда превысили допустимый размер запроса (10 МБ).',
+        });
+        return;
+      }
+      if (errObj?.type === 'entity.parse.failed') {
+        res.status(400).json({
+          error: 'Некорректный JSON в теле запроса.',
+        });
+        return;
+      }
+      const status = errObj?.status || errObj?.statusCode || 500;
+      res.status(status).json({
+        error: errObj?.message || 'Внутренняя ошибка API-сервера.',
+      });
+    }
+  );
 
   const isProd = options.isProduction ?? process.env.NODE_ENV === 'production';
   if (!isProd) {

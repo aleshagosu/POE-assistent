@@ -1,16 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  CheckCircle2,
+  ClipboardPaste,
   Coins,
   Dice5,
   Hammer,
   Layers,
   Loader2,
   ShoppingBag,
+  X,
 } from 'lucide-react';
 import type { CraftItemResult, ParsedBuild } from '../types/pob';
+import { postAiWithKeepalive } from '../utils/api';
 import { translateSlot } from '../utils/formatters';
+import { parsePastedReferenceItem } from '../utils/pastedItemParser';
 import { PoBItemCard } from './PoBItemCard';
 
 interface CraftTabProps {
@@ -34,6 +39,7 @@ const SLOTS = [
   'Flask 3',
   'Flask 4',
   'Flask 5',
+  'Jewel',
 ];
 
 const CRAFT_BUDGETS = [
@@ -49,6 +55,7 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
   const [budget, setBudget] = useState(CRAFT_BUDGETS[1]);
   const [requirements, setRequirements] = useState('');
   const [loading, setLoading] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CraftItemResult | null>(null);
 
@@ -57,6 +64,47 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
       setSlot(initialSlot);
     }
   }, [initialSlot]);
+
+  useEffect(() => {
+    if (!loading) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [loading]);
+
+  const parsedPastedItem = useMemo(
+    () => parsePastedReferenceItem(requirements),
+    [requirements]
+  );
+
+  // When a PoE / PoB item is pasted, automatically select its matching equipment slot
+  // (keeping Ring 2 or Flask 2-5 if user already chose that specific sub-slot).
+  useEffect(() => {
+    const detected = parsedPastedItem?.detectedSlot;
+    if (!detected) return;
+    setSlot((prev) => {
+      if (detected === 'Ring 1' && (prev === 'Ring 1' || prev === 'Ring 2')) return prev;
+      if (detected === 'Flask 1' && prev.startsWith('Flask ')) return prev;
+      if (SLOTS.includes(detected)) return detected;
+      return prev;
+    });
+  }, [parsedPastedItem?.detectedSlot]);
+
+  const handlePasteFromClipboard = async () => {
+    try {
+      const clipText = await navigator.clipboard.readText();
+      if (clipText && clipText.trim()) {
+        setRequirements(clipText.trim());
+      }
+    } catch {
+      // Clipboard API may require manual Ctrl+V in some browsers
+    }
+  };
 
   const currentItem =
     build.equipment.find((i) => i.slot === slot) ||
@@ -67,16 +115,15 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/ai/craft-item', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ build, slot, budget, requirements }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Не удалось подобрать предмет.');
+      const data = await postAiWithKeepalive<{ result?: CraftItemResult }>(
+        '/api/ai/craft-item',
+        { build, slot, budget, requirements },
+        'Не удалось подобрать предмет и план крафта'
+      );
+      if (!data.result) {
+        throw new Error('Сервер вернул пустой результат крафта.');
       }
-      setResult(data.result as CraftItemResult);
+      setResult(data.result);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка генерации предмета.');
     } finally {
@@ -137,18 +184,97 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
           </div>
         </div>
 
-        <div>
-          <label htmlFor="craft-req" className="block text-xs text-[#949BAA] mb-1.5">
-            Пожелания к модам (необязательно)
-          </label>
-          <input
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="craft-req" className="block text-xs text-[#949BAA]">
+              Пожелания к модам или предмет-образец из PoE / PoB (необязательно)
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePasteFromClipboard}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[#283040] bg-[#0B0D11] hover:border-[#C89B54]/70 text-[11px] text-[#C8C2B5] hover:text-[#F0D39A] transition-colors cursor-pointer"
+                title="Вставить скопированный предмет (Ctrl+C из игры или PoB)"
+              >
+                <ClipboardPaste className="w-3 h-3" />
+                <span>Вставить из буфера</span>
+              </button>
+              {requirements.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setRequirements('')}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#283040] bg-[#0B0D11] hover:border-[#7F2D2D] text-[11px] text-[#8F96A6] hover:text-[#F3B1B1] transition-colors cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Очистить</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <textarea
             id="craft-req"
-            type="text"
+            rows={parsedPastedItem ? 5 : 3}
             value={requirements}
             onChange={(e) => setRequirements(e.target.value)}
-            placeholder="Например: максимум Energy Shield, +2 к камням миньонов, Spell Suppression или -mana cost..."
-            className="w-full rounded-lg border border-[#283040] bg-[#0B0D11] px-3.5 py-2.5 text-xs text-[#E6E2D8] placeholder:text-[#5B6375] focus:outline-none focus:border-[#C89B54]"
+            placeholder="Напишите нужные моды текстом ИЛИ вставьте через Ctrl+V готовый предмет из Path of Exile (Ctrl+C в игре) или Path of Building — мы автоматически распознаем базу, слот и все нужные статы для крафта."
+            className="w-full rounded-lg border border-[#283040] bg-[#0B0D11] px-3.5 py-2.5 text-xs text-[#E6E2D8] placeholder:text-[#5B6375] focus:outline-none focus:border-[#C89B54] font-mono leading-relaxed resize-y"
           />
+
+          {parsedPastedItem && (
+            <div className="rounded-lg border border-[#3B4B3A] bg-[#0E1612] px-3.5 py-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[#8CE0B0] font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Распознан предмет-образец ({parsedPastedItem.sourceFormat === 'ingame' ? 'из игры PoE' : 'из PoB'}):{' '}
+                    <span className="text-[#F2ECE0]">{parsedPastedItem.baseType}</span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#94A39B]">
+                  {parsedPastedItem.detectedSlot && (
+                    <span>Слот: {translateSlot(parsedPastedItem.detectedSlot)}</span>
+                  )}
+                  {parsedPastedItem.itemLevel ? <span>· ilvl {parsedPastedItem.itemLevel}</span> : null}
+                  {parsedPastedItem.influences.length > 0 && (
+                    <span>· {parsedPastedItem.influences.join(' / ')}</span>
+                  )}
+                  {parsedPastedItem.synthesised && <span>· Synthesised</span>}
+                </div>
+              </div>
+
+              {(parsedPastedItem.implicits.length > 0 ||
+                parsedPastedItem.fracturedMods.length > 0 ||
+                parsedPastedItem.explicits.length > 0 ||
+                parsedPastedItem.craftedMods.length > 0) && (
+                <div className="border-t border-[#1F3124] pt-2 space-y-1 text-[11px]">
+                  <div className="text-[#7E9689] mb-1">
+                    Целевые статы, под которые будет рассчитан план крафта:
+                  </div>
+                  {parsedPastedItem.implicits.map((m, i) => (
+                    <div key={`p-imp-${i}`} className="text-[#9BB4E8]">
+                      • {m} <span className="text-[#657599]">(implicit)</span>
+                    </div>
+                  ))}
+                  {parsedPastedItem.fracturedMods.map((m, i) => (
+                    <div key={`p-fr-${i}`} className="text-[#E3C578]">
+                      • {m} <span className="text-[#9E884E]">(fractured)</span>
+                    </div>
+                  ))}
+                  {parsedPastedItem.explicits.map((m, i) => (
+                    <div key={`p-ex-${i}`} className="text-[#CBD7F2]">
+                      • {m}
+                    </div>
+                  ))}
+                  {parsedPastedItem.craftedMods.map((m, i) => (
+                    <div key={`p-cr-${i}`} className="text-[#9ED0FF]">
+                      • {m} <span className="text-[#648BB3]">(crafted)</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end">
@@ -161,7 +287,9 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
             {loading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Расчёт крафта по RePoE...</span>
+                <span>
+                  Расчёт крафта по RePoE...{elapsedSec > 0 ? ` (${elapsedSec}с)` : ''}
+                </span>
               </>
             ) : (
               <>

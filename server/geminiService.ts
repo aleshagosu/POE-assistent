@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Response } from 'express';
 import type {
   AiAuditResult,
@@ -15,9 +15,37 @@ import {
 import { getLivePricesContextForCrafting } from './economyService.ts';
 import { getRePoECraftingContextForSlot } from './gameDataService.ts';
 import { buildContextForAI } from './pobParser.ts';
+import {
+  formatPastedReferenceForPrompt,
+  parsePastedReferenceItem,
+} from '../src/utils/pastedItemParser.ts';
 
 const DEFAULT_PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
+function getThinkingConfigForModel(
+  modelName: string,
+  level: ThinkingLevel
+): { thinkingConfig?: { thinkingLevel: ThinkingLevel } } {
+  const normalized = modelName.trim().toLowerCase();
+  // thinkingLevel is supported on Gemini 3 and Gemini 4 series models
+  if (normalized.startsWith('gemini-4') || normalized.startsWith('gemini-3')) {
+    return { thinkingConfig: { thinkingLevel: level } };
+  }
+  return {};
+}
+
+function extractJsonObject(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1);
+  }
+  return trimmed;
+}
 
 function createGenAIClient(apiKeyOverride?: string): GoogleGenAI {
   const apiKey = apiKeyOverride?.replace(/[\uFEFF\s]+/g, '') || getActiveGeminiApiKey();
@@ -294,7 +322,8 @@ export async function testGeminiConnection(
 }
 
 export const POE_COACH_RULES = `Ты — опытный эксперт по Path of Exile 1, крафту (уровня Craft of Exile) и программе Path of Building (Community Fork).
-Отвечай на русском языке, используя привычные для игроков PoE 1 термины и названия уников/камней/модов/валюты на английском (например: Spell Suppression, Chaos Inoculation, Chaos Resistance, Deafening Essence of Woe, Dense Fossil, Harvest Reforge Defence, Suffixes Cannot Be Changed, Wild Bristle Matron, Veiled Orb, Eldritch Chaos/Annul/Exalt, Divine Orbs, Create Custom).
+СТРОГОЕ ПРАВИЛО ЯЗЫКА: ВСЕ твои ответы, объяснения, заголовки, описания шагов, рекомендации по базе, шансы, оценка стоимости, советы и тексты во всех полях JSON ДОЛЖНЫ БЫТЬ НАПИСАНЫ НА РУССКОМ ЯЗЫКЕ. Никогда не пиши целые предложения на английском (кроме поля pobCustomItem).
+На английском оставляй ТОЛЬКО привычные для игроков PoE 1 игровые термины и названия баз/уников/камней/модов/валюты внутри русских фраз (например: Amethyst Ring, Spell Suppression, Chaos Inoculation, Chaos Resistance, Deafening Essence of Woe, Dense Fossil, Harvest Reforge Chaos, Suffixes Cannot Be Changed, Wild Bristle Matron, Veiled Orb, Eldritch Chaos/Annul/Exalt, Divine Orbs, Create Custom).
 Опирайся СТРОГО на реальные цифры, предметы, камни, дерево и конфиг из загруженного билда PoB, а также на приложенную базу RePoE — никогда не выдумывай вещи, которых нет в билде.
 Если у билда выучен Chaos Inoculation (Life = 1 или CI), НИКОГДА не советуй Chaos Resistance или +Life — фокусируйся на Energy Shield, ES recharge/leech/regen, стихийных резистах и физ. защите.
 Когда тебя спрашивают КАК СКРАФТИТЬ предмет (в чате или в разделе Крафт):
@@ -332,6 +361,7 @@ export async function analyzeBuildWithAI(
 Целевой контент: ${goal}
 
 Проведи глубокий, практичный аудит этого билда Path of Exile 1.
+ЯЗЫК ОТВЕТА (СТРОГО): все текстовые поля JSON (summary, playstyleVerdict, offenseAnalysis, defenseAnalysis, upgrades, gemAndConfigTips) пиши СТРОГО НА РУССКОМ ЯЗЫКЕ (используя английские названия только для терминов/предметов PoE 1 и поля pobCustomItem).
 Выдели главные узкие места по урону и выживаемости, составь 4–5 приоритетных апгрейдов (от самого выгодного по соотношению цена/прирост к более дорогим) в рамках указанного бюджета, и для 2–3 самых важных слотов приложи готовый валидный предмет в формате PoB (Rarity / Name / Base / Implicits / моды на английском) для вставки через Items -> Create Custom в Path of Building.`;
 
   const response = await runWithRetryAndFallback((modelName) =>
@@ -340,6 +370,7 @@ export async function analyzeBuildWithAI(
       contents: prompt,
       config: {
         systemInstruction: POE_COACH_RULES,
+        ...getThinkingConfigForModel(modelName, ThinkingLevel.LOW),
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -431,7 +462,7 @@ export async function analyzeBuildWithAI(
     throw new Error('Модель вернула пустой ответ при аудите билда.');
   }
 
-  return JSON.parse(text) as AiAuditResult;
+  return JSON.parse(extractJsonObject(text)) as AiAuditResult;
 }
 
 export async function craftPoBItemWithAI(
@@ -447,25 +478,36 @@ export async function craftPoBItemWithAI(
     build.flasks.find((i) => i.slot === slot) ||
     build.jewels.find((i) => i.slot === slot);
 
-  const repoeCraftHint = getRePoECraftingContextForSlot(slot, build, currentItem?.baseType);
+  const pastedRef = parsePastedReferenceItem(requirements);
+  const preferredBaseType = pastedRef?.baseType || currentItem?.baseType;
+  const repoeCraftHint = getRePoECraftingContextForSlot(slot, build, preferredBaseType);
   const livePricesHint = getLivePricesContextForCrafting();
+  const pastedRefBlock = pastedRef ? `\n${formatPastedReferenceForPrompt(pastedRef)}\n` : '';
+
+  const targetInstructions = pastedRef
+    ? `2. ГЛАВНОЕ ТРЕБОВАНИЕ — КРАФТ ПО ОБРАЗЦУ ИГРОКА: Игрок вставил конкретный предмет из игры / PoB («${pastedRef.name}», база «${pastedRef.baseType}»).
+   - Ты ОБЯЗАН спроектировать план крафта ИМЕННО ПОД ЭТИ СТАТЫ И БАЗУ с образца (учитывая все указанные Fractured, Implicit, Explicit и Crafted моды, Influence и дополнительный комментарий игрока, если он есть).
+   - В поле pobCustomItem ОБЯЗАТЕЛЬНО сохрани базу «${pastedRef.baseType}» (или укажи, если нужна чуть другая, только если на этой базе мод невозможен) и включи ВСЕ целевые статы/моды с вставленного предмета в валидном формате PoB!
+   - Если указанный бюджет (${budget}) меньше, чем стоит 100% идеальная копия с T1-тирами всех 6 модов — честно предупреди об этом на русском, сделай реалистичные тиры под бюджет в pobCustomItem (сохранив ВСЕ ключевые нужные статы с образца) и распиши, как именно скрафтить эти моды максимально дёшево (какой мод взять Fractured, чем роллить, где метамоды/Harvest/Veiled/станок).`
+    : `2. Сгенерируй конкретный, реалистичный для PoE 1 предмет (редкий с правильными префиксами/суффиксами или оптимальный уник) под указанный бюджет.`;
 
   const prompt = `${buildContext}
-${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePricesHint}\n` : ''}
+${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePricesHint}\n` : ''}${pastedRefBlock}
 === ЗАПРОС НА ПОДБОР И ПОДРОБНЫЙ КРАФТ ПРЕДМЕТА ДЛЯ POB ===
 Целевой слот: ${slot}
-Текущий предмет в слоте: ${currentItem ? `${currentItem.name} (${currentItem.baseType}) — ${[...currentItem.implicits, ...currentItem.explicits, ...currentItem.craftedMods].join('; ')}` : 'Слот пуст'}
+Текущий предмет в слоте билда: ${currentItem ? `${currentItem.name} (${currentItem.baseType}) — ${[...currentItem.implicits, ...currentItem.explicits, ...currentItem.craftedMods].join('; ')}` : 'Слот пуст'}
 Бюджет: ${budget}
-Пожелания игрока: ${requirements || 'Максимально эффективный апгрейд под текущие дыры в билде'}
+Пожелания игрока: ${pastedRef ? (pastedRef.extraNotes || 'Скрафтить предмет со статами с вставленного выше образца') : (requirements || 'Максимально эффективный апгрейд под текущие дыры в билде')}
 
 ЗАДАЧА:
-1. Сгенерируй конкретный, реалистичный для PoE 1 предмет (редкий с правильными префиксами/суффиксами или оптимальный уник) под указанный бюджет.
-2. Поле pobCustomItem ДОЛЖНО быть в точном формате Path of Building на английском языке, чтобы игрок скопировал его и вставил в PoB через Items -> Create Custom без ошибок парсинга.
-3. РАСПИШИ КРАФТ МАКСИМАЛЬНО ПОДРОБНО (НЕ КРАТКО!):
-   - Укажи в baseRecommendation точную базу из RePoE, минимальный Item Level (под нужные T1/T2 тиры), нужен ли Fractured-мод или Influence, и почему именно эта база.
-   - Составь currencyShoppingList: полный список валюты/материалов (база, эссенции, фоссилы/резонаторы, Harvest Lifeforce, Wild Bristle Matron / Divine Orbs на метамоды, Eldritch Ichors/Embers/Annuls, Orb of Annulment, Veiled Orb и т.д.) с примерным количеством и стоимостью каждого пункта.
-   - Составь detailedSteps из 5–7 ПОДРОБНЫХ шагов: в каждом шаге дай развёрнутую инструкцию (3–5 предложений: что именно нажимать, какие моды/тиры ловить, когда останавливаться, какие префиксы/суффиксы должны остаться открытыми), точное количество валюты для этого шага, реалистичные шансы/среднее число попыток на основе весов RePoE (например «~1 из 16 (~6.2%), в среднем 15–20 эссенций» или «100% гарантия со станка»), и совет/план спасения (warningOrTip) на случай, если аффиксы забились или прокнул лишний мод.
-   - Если для этого слота и бюджета разумнее купить готовый уник или готовую вещь — честно объясни это, но всё равно распиши альтернативный пошаговый крафт редкой вещи (или доводку уника: качество, катализаторы, намазка, коррапт/линки/цвета сокетов).`;
+1. ЯЗЫК ОТВЕТА (СТРОГО ОБЯЗАТЕЛЬНО): ВСЕ текстовые поля JSON — itemTitle, estimatedCost, baseRecommendation, overallSuccessOdds, whyUpgrade, currencyShoppingList (quantity, estimatedCost, purpose), detailedSteps (title, instruction, currencyNeeded, estimatedOdds, warningOrTip), craftingSteps, tradeSearchFilters — ПИШИ СТРОГО НА РУССКОМ ЯЗЫКЕ! Не переходи на английский язык, даже если входные данные RePoE или вставленный предмет на английском. На английском разрешено писать ТОЛЬКО само поле pobCustomItem и игровые названия предметов/валюты/модов PoE 1 внутри русских предложений (например: «Купите базу Amethyst Ring с ilvl 84+ и заспамьте Deafening Essence of Anger»).
+${targetInstructions}
+3. Поле pobCustomItem ДОЛЖНО быть в точном формате Path of Building на английском языке, чтобы игрок скопировал его и вставил в PoB через Items -> Create Custom без ошибок парсинга.
+4. РАСПИШИ КРАФТ МАКСИМАЛЬНО ПОДРОБНО НА РУССКОМ ЯЗЫКЕ (НЕ КРАТКО!):
+   - Укажи в baseRecommendation (на русском) точную базу из RePoE, минимальный Item Level (под нужные T1/T2 тиры), нужен ли Fractured-мод или Influence, и почему именно эта база.
+   - Составь currencyShoppingList (на русском): полный список валюты/материалов (база, эссенции, фоссилы/резонаторы, Harvest Lifeforce, Wild Bristle Matron / Divine Orbs на метамоды, Eldritch Ichors/Embers/Annuls, Orb of Annulment, Veiled Orb и т.д.) с примерным количеством и стоимостью каждого пункта.
+   - Составь detailedSteps из 5–7 ПОДРОБНЫХ шагов НА РУССКОМ ЯЗЫКЕ: в каждом шаге дай развёрнутую инструкцию (3–5 предложений на русском: что именно нажимать, какие моды/тиры ловить, когда останавливаться, какие префиксы/суффиксы должны остаться открытыми), точное количество валюты для этого шага, реалистичные шансы/среднее число попыток на основе весов RePoE (например «~1 из 16 (~6.2%), в среднем 15–20 эссенций» или «100% гарантия со станка»), и совет/план спасения (warningOrTip) на случай, если аффиксы забились или прокнул лишний мод.
+   - Если для этого слота и бюджета разумнее купить готовый уник или готовую вещь — честно объясни это на русском, но всё равно распиши альтернативный пошаговый крафт редкой вещи (или доводку уника: качество, катализаторы, намазка, коррапт/линки/цвета сокетов).`;
 
   const response = await runWithRetryAndFallback((modelName) =>
     ai.models.generateContent({
@@ -473,76 +515,83 @@ ${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePric
       contents: prompt,
       config: {
         systemInstruction: POE_COACH_RULES,
+        ...getThinkingConfigForModel(modelName, ThinkingLevel.LOW),
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            itemTitle: { type: Type.STRING, description: 'Название предмета и базы.' },
+            itemTitle: {
+              type: Type.STRING,
+              description: 'На русском языке: понятное название рекомендуемого предмета и его базы (например: «Редкое кольцо Amethyst Ring на Chaos Res, HP и урон»).',
+            },
             slot: { type: Type.STRING },
             estimatedCost: {
               type: Type.STRING,
-              description: 'Итоговая оценка стоимости крафта в Chaos / Divine Orbs (диапазон: при везении и в среднем).',
+              description: 'На русском языке: итоговая оценка стоимости крафта в Chaos / Divine Orbs (например: «5–8 Divine Orbs в среднем, от 3 Div при везении»).',
             },
             baseRecommendation: {
               type: Type.STRING,
               description:
-                'Точная рекомендация по базе предмета из RePoE, минимальный Item Level (ilvl), нужен ли Fractured мод или Influence и почему.',
+                'СТРОГО НА РУССКОМ ЯЗЫКЕ: подробная рекомендация по базе предмета из RePoE, минимальный Item Level (ilvl), нужен ли Fractured-мод или Influence и почему именно эта база подходит билду.',
             },
             overallSuccessOdds: {
               type: Type.STRING,
               description:
-                'Сводка по шансам и разбросу: среднее число попыток/ролов, на каком шаге главный рандом и оценка рисков.',
+                'СТРОГО НА РУССКОМ ЯЗЫКЕ: сводка по шансам и разбросу — среднее число попыток/роллов, на каком шаге главный рандом и оценка рисков.',
             },
             pobCustomItem: {
               type: Type.STRING,
               description:
-                'Валидный текст предмета на английском для PoB Create Custom (строки Rarity, Name, Base, Item Level, Implicits, моды).',
+                'ТОЛЬКО это поле на английском: валидный текст предмета для PoB Create Custom (строки Rarity, Name, Base, Item Level, Implicits, моды).',
             },
             whyUpgrade: {
               type: Type.STRING,
               description:
-                'Подробное сравнение с текущим предметом и какие проблемы билда закрывает эта вещь.',
+                'СТРОГО НА РУССКОМ ЯЗЫКЕ: подробное сравнение с текущим предметом и какие проблемы билда закрывает эта вещь.',
             },
             currencyShoppingList: {
               type: Type.ARRAY,
-              description: 'Полный список валюты и расходников, которые стоит подготовить до начала крафта.',
+              description: 'Полный список валюты и расходников, которые нужно подготовить до начала крафта (описания на русском языке).',
               items: {
                 type: Type.OBJECT,
                 properties: {
-                  currency: { type: Type.STRING, description: 'Название валюты/эссенции/фоссила/базы.' },
-                  quantity: { type: Type.STRING, description: 'Примерное количество (например, 15–25 шт. или 2 500 Vivid Lifeforce).' },
-                  estimatedCost: { type: Type.STRING, description: 'Примерная цена в Chaos / Divine.' },
-                  purpose: { type: Type.STRING, description: 'Для какого этапа крафта используется.' },
+                  currency: { type: Type.STRING, description: 'Название валюты/эссенции/фоссила/базы (можно с русским пояснением).' },
+                  quantity: { type: Type.STRING, description: 'На русском: примерное количество (например: «15–25 шт.» или «2 500 Vivid Lifeforce»).' },
+                  estimatedCost: { type: Type.STRING, description: 'На русском: примерная цена в Chaos / Divine (например: «~1.5 Divine» или «~80 Chaos»).' },
+                  purpose: { type: Type.STRING, description: 'СТРОГО НА РУССКОМ ЯЗЫКЕ: для какого этапа крафта используется этот расходник.' },
                 },
                 required: ['currency', 'quantity', 'estimatedCost', 'purpose'],
               },
             },
             detailedSteps: {
               type: Type.ARRAY,
-              description: '5–7 максимально подробных шагов крафта с валютой, шансами и действиями при неудаче.',
+              description: '5–7 максимально подробных шагов крафта СТРОГО НА РУССКОМ ЯЗЫКЕ с валютой, шансами и действиями при неудаче.',
               items: {
                 type: Type.OBJECT,
                 properties: {
                   stepNumber: { type: Type.INTEGER },
-                  title: { type: Type.STRING, description: 'Понятный заголовок шага (например: «Подготовка базы ilvl 86+ и качества»).' },
+                  title: {
+                    type: Type.STRING,
+                    description: 'СТРОГО НА РУССКОМ ЯЗЫКЕ: понятный заголовок шага (например: «Подготовка базы ilvl 84+ и заточка катализаторами»).',
+                  },
                   instruction: {
                     type: Type.STRING,
                     description:
-                      'Развёрнутое пошаговое объяснение (3–5 предложений): что делать, какие именно моды/тиры ловить, какие слоты префиксов/суффиксов держать открытыми и когда переходить к следующему шагу.',
+                      'СТРОГО НА РУССКОМ ЯЗЫКЕ: развёрнутое пошаговое объяснение (3–5 предложений): что нажимать, какие именно моды/тиры ловить, какие префиксы/суффиксы держать открытыми и когда переходить к следующему шагу.',
                   },
                   currencyNeeded: {
                     type: Type.STRING,
-                    description: 'Точная валюта и ориентировочное количество/стоимость на этом шаге.',
+                    description: 'На русском языке: точная валюта и ориентировочное количество/стоимость на этом шаге.',
                   },
                   estimatedOdds: {
                     type: Type.STRING,
                     description:
-                      'Оценка шанса и среднего числа попыток по весам RePoE (например: «~5–7% за клик · в среднем 14–20 попыток» или «100% гарантированно»).',
+                      'СТРОГО НА РУССКОМ ЯЗЫКЕ: оценка шанса и среднего числа попыток по весам RePoE (например: «~5–7% за клик · в среднем 14–20 попыток» или «100% гарантированно со станка»).',
                   },
                   warningOrTip: {
                     type: Type.STRING,
                     description:
-                      'Практический совет или план спасения при неудаче (что делать, если забились все 3 префикса/суффикса или выпал плохой мод).',
+                      'СТРОГО НА РУССКОМ ЯЗЫКЕ: практический совет или план спасения при неудаче (что делать, если забились все 3 префикса/суффикса или выпал лишний мод).',
                   },
                 },
                 required: ['stepNumber', 'title', 'instruction', 'currencyNeeded', 'estimatedOdds'],
@@ -551,12 +600,12 @@ ${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePric
             craftingSteps: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
-              description: 'Краткий чек-лист тех же шагов (по 1 строке на шаг).',
+              description: 'СТРОГО НА РУССКОМ ЯЗЫКЕ: краткий чек-лист тех же шагов (по 1 строке на шаг).',
             },
             tradeSearchFilters: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
-              description: 'Какие фильтры выставить на pathofexile.com/trade, чтобы купить похожую вещь или базу.',
+              description: 'На русском языке (с английскими названиями модов): какие фильтры выставить на pathofexile.com/trade, чтобы купить похожую вещь или базу.',
             },
           },
           required: [
@@ -582,7 +631,7 @@ ${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePric
     throw new Error('Не удалось сгенерировать предмет для PoB.');
   }
 
-  return JSON.parse(text) as CraftItemResult;
+  return JSON.parse(extractJsonObject(text)) as CraftItemResult;
 }
 
 function detectCraftSlotFromMessage(text: string): string | null {

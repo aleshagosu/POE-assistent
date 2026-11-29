@@ -29,6 +29,7 @@ const SLOT_RU: Record<string, string> = {
   'Flask 3': 'Фласка 3',
   'Flask 4': 'Фласка 4',
   'Flask 5': 'Фласка 5',
+  Jewel: 'Джевел / Кластер',
 };
 
 export function translateSlot(slot: string): string {
