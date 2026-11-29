@@ -1,0 +1,316 @@
+import type { Response } from 'express';
+import type {
+  AiAuditResult,
+  ChatMessage,
+  CraftItemResult,
+  OllamaModelInfo,
+  ParsedBuild,
+} from '../src/types/pob.ts';
+import { validateOllamaUrl } from './desktopConfig.ts';
+import { POE_COACH_RULES } from './geminiService.ts';
+import { buildContextForAI } from './pobParser.ts';
+
+interface OllamaTagEntry {
+  name?: string;
+  size?: number;
+  modified_at?: string;
+  details?: {
+    parameter_size?: string;
+  };
+}
+
+export async function listOllamaModels(rawUrl: string): Promise<OllamaModelInfo[]> {
+  const origin = validateOllamaUrl(rawUrl);
+
+  let response: globalThis.Response;
+  try {
+    response = await fetch(`${origin}/api/tags`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    throw new Error(
+      `Не удалось подключиться к локальной Ollama по адресу ${origin}. Убедитесь, что Ollama запущена на ПК.`
+    );
+  }
+
+  if (!response.ok) {
+    throw new Error(`Ollama вернула ошибку HTTP ${response.status}.`);
+  }
+
+  const data = (await response.json()) as { models?: OllamaTagEntry[] };
+  const models = Array.isArray(data.models) ? data.models : [];
+
+  return models
+    .filter((m) => typeof m.name === 'string' && m.name.trim().length > 0)
+    .map((m) => ({
+      name: String(m.name),
+      sizeBytes: Number(m.size || 0),
+      modifiedAt: m.modified_at,
+      parameterSize: m.details?.parameter_size,
+    }));
+}
+
+function extractJsonObject(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1);
+  }
+  return trimmed;
+}
+
+async function callOllamaJson(
+  rawUrl: string,
+  model: string,
+  systemInstruction: string,
+  userPrompt: string
+): Promise<unknown> {
+  const origin = validateOllamaUrl(rawUrl);
+
+  let response: globalThis.Response;
+  try {
+    response = await fetch(`${origin}/api/chat`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(180000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: 'json',
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+  } catch {
+    throw new Error(
+      `Нет связи с локальной Ollama (${origin}). Проверьте, что Ollama запущена и модель «${model}» скачана.`
+    );
+  }
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(
+      `Ошибка локальной Ollama (HTTP ${response.status}): ${errText.slice(0, 200) || 'проверьте имя модели.'}`
+    );
+  }
+
+  const data = (await response.json()) as { message?: { content?: string } };
+  const content = data?.message?.content || '';
+  if (!content.trim()) {
+    throw new Error('Локальная модель Ollama вернула пустой ответ.');
+  }
+
+  return JSON.parse(extractJsonObject(content));
+}
+
+export async function analyzeBuildWithOllama(
+  build: ParsedBuild,
+  budget: string,
+  goal: string,
+  ollamaUrl: string,
+  model: string
+): Promise<AiAuditResult> {
+  const buildContext = buildContextForAI(build);
+  const prompt = `${buildContext}
+
+=== ЗАДАЧА ПОЛЬЗОВАТЕЛЯ ===
+Бюджет: ${budget}
+Целевой контент: ${goal}
+
+Верни СТРОГО валидный JSON-объект следующей структуры (все тексты на русском, кроме pobCustomItem на английском в формате PoB):
+{
+  "summary": "2-3 предложения о состоянии билда",
+  "playstyleVerdict": "для какого контента готов и что мешает идти выше",
+  "offenseAnalysis": "разбор урона",
+  "defenseAnalysis": "разбор выживаемости",
+  "upgrades": [
+    {
+      "priority": 1,
+      "slot": "Слот",
+      "title": "Название апгрейда",
+      "estimatedBudget": "Цена в Chaos/Divine",
+      "impactSummary": "Ожидаемый прирост",
+      "explanation": "Почему это важно",
+      "tradeSearchTips": ["фильтр 1", "фильтр 2"],
+      "pobCustomItem": "Rarity: RARE\\nName\\nBase\\nImplicits: 0\\n..."
+    }
+  ],
+  "gemAndConfigTips": ["совет 1", "совет 2"]
+}`;
+
+  const raw = (await callOllamaJson(
+    ollamaUrl,
+    model,
+    POE_COACH_RULES,
+    prompt
+  )) as Partial<AiAuditResult>;
+
+  return {
+    summary: String(raw.summary || 'Аудит выполнен локальной моделью.'),
+    playstyleVerdict: String(raw.playstyleVerdict || ''),
+    offenseAnalysis: String(raw.offenseAnalysis || ''),
+    defenseAnalysis: String(raw.defenseAnalysis || ''),
+    upgrades: Array.isArray(raw.upgrades)
+      ? raw.upgrades.map((u, idx) => ({
+          priority: Number(u?.priority || idx + 1),
+          slot: String(u?.slot || 'Экипировка'),
+          title: String(u?.title || `Апгрейд #${idx + 1}`),
+          estimatedBudget: String(u?.estimatedBudget || budget),
+          impactSummary: String(u?.impactSummary || ''),
+          explanation: String(u?.explanation || ''),
+          tradeSearchTips: Array.isArray(u?.tradeSearchTips)
+            ? u.tradeSearchTips.map((t) => String(t))
+            : [],
+          pobCustomItem: typeof u?.pobCustomItem === 'string' ? u.pobCustomItem : undefined,
+        }))
+      : [],
+    gemAndConfigTips: Array.isArray(raw.gemAndConfigTips)
+      ? raw.gemAndConfigTips.map((t) => String(t))
+      : [],
+  };
+}
+
+export async function craftPoBItemWithOllama(
+  build: ParsedBuild,
+  slot: string,
+  budget: string,
+  requirements: string,
+  ollamaUrl: string,
+  model: string
+): Promise<CraftItemResult> {
+  const buildContext = buildContextForAI(build);
+  const currentItem =
+    build.equipment.find((i) => i.slot === slot) ||
+    build.flasks.find((i) => i.slot === slot) ||
+    build.jewels.find((i) => i.slot === slot);
+
+  const prompt = `${buildContext}
+
+=== ЗАПРОС НА ПРЕДМЕТ ДЛЯ POB ===
+Целевой слот: ${slot}
+Текущий предмет: ${currentItem ? `${currentItem.name} (${currentItem.baseType})` : 'Пусто'}
+Бюджет: ${budget}
+Пожелания: ${requirements || 'Максимально эффективный апгрейд'}
+
+Верни СТРОГО валидный JSON:
+{
+  "itemTitle": "Название предмета и базы",
+  "slot": "${slot}",
+  "estimatedCost": "Оценка стоимости",
+  "pobCustomItem": "Rarity: RARE\\nName\\nBase\\nItem Level: 84\\nImplicits: 0\\n...",
+  "whyUpgrade": "Почему эта вещь лучше текущей",
+  "craftingSteps": ["шаг 1", "шаг 2"],
+  "tradeSearchFilters": ["фильтр 1", "фильтр 2"]
+}`;
+
+  const raw = (await callOllamaJson(
+    ollamaUrl,
+    model,
+    POE_COACH_RULES,
+    prompt
+  )) as Partial<CraftItemResult>;
+
+  return {
+    itemTitle: String(raw.itemTitle || `Предмет для ${slot}`),
+    slot: String(raw.slot || slot),
+    estimatedCost: String(raw.estimatedCost || budget),
+    pobCustomItem: String(raw.pobCustomItem || ''),
+    whyUpgrade: String(raw.whyUpgrade || ''),
+    craftingSteps: Array.isArray(raw.craftingSteps) ? raw.craftingSteps.map((s) => String(s)) : [],
+    tradeSearchFilters: Array.isArray(raw.tradeSearchFilters)
+      ? raw.tradeSearchFilters.map((f) => String(f))
+      : [],
+  };
+}
+
+export async function streamBuildChatWithOllama(
+  build: ParsedBuild,
+  messages: ChatMessage[],
+  ollamaUrl: string,
+  model: string,
+  res: Response
+): Promise<void> {
+  const origin = validateOllamaUrl(ollamaUrl);
+  const buildContext = buildContextForAI(build);
+
+  const systemInstruction = `${POE_COACH_RULES}
+
+Ниже полные данные активного билда игрока из Path of Building:
+${buildContext}`;
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  try {
+    const response = await fetch(`${origin}/api/chat`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(180000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: true,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          ...messages.slice(-14).map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+        ],
+      }),
+    });
+
+    if (!response.ok || !response.body) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(
+        `Ollama вернула ошибку HTTP ${response.status}: ${errText.slice(0, 180) || 'проверьте выбранную модель.'}`
+      );
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as { message?: { content?: string }; done?: boolean };
+          if (parsed.message?.content) {
+            res.write(`data: ${JSON.stringify({ chunk: parsed.message.content })}\n\n`);
+          }
+        } catch {
+          // Skip malformed partial chunk
+        }
+      }
+    }
+
+    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+    res.end();
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : `Не удалось подключиться к локальной Ollama (${origin}).`;
+    res.write(`data: ${JSON.stringify({ error: msg })}\n\n`);
+    res.end();
+  }
+}

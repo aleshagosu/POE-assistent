@@ -1,16 +1,17 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import type { Response } from 'express';
 import type { AiAuditResult, ChatMessage, CraftItemResult, ParsedBuild } from '../src/types/pob.ts';
+import { getActiveGeminiApiKey } from './desktopConfig.ts';
 import { buildContextForAI } from './pobParser.ts';
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 function getGenAIClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getActiveGeminiApiKey();
   if (!apiKey) {
     throw new Error(
-      'API-ключ Gemini не настроен на сервере. Проверьте настройки Secrets в панели управления.'
+      'API-ключ Gemini не задан. Укажите его в настройках приложения (или переключитесь на локальную Ollama).'
     );
   }
   return new GoogleGenAI({
@@ -82,7 +83,7 @@ export function formatFriendlyGeminiError(err: unknown): string {
   return raw || 'Не удалось получить ответ от ИИ-советника.';
 }
 
-const POE_COACH_RULES = `Ты — опытный эксперт по Path of Exile 1 и программе Path of Building (Community Fork).
+export const POE_COACH_RULES = `Ты — опытный эксперт по Path of Exile 1 и программе Path of Building (Community Fork).
 Отвечай на русском языке, используя привычные для игроков PoE 1 термины и названия уников/камней/модов на английском (например: Spell Suppression, Chaos Inoculation, Chaos Resistance, Determination, Awakened Gems, Divine Orbs, Eldritch implicits, Create Custom).
 Опирайся СТРОГО на реальные цифры, предметы, камни и конфиг из загруженного билда PoB — никогда не выдумывай вещи, которых нет в билде.
 Если у билда выучен Chaos Inoculation (Life = 1 или CI), НИКОГДА не советуй Chaos Resistance или +Life — фокусируйся на Energy Shield, ES recharge/leech/regen, стихийных резистах и физ. защите.

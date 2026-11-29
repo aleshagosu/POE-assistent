@@ -1,0 +1,26 @@
+appId: com.exileforge.pob
+productName: ExileForge
+copyright: ExileForge PoB Companion
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: ExileForge.exe
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ExileForge-Setup-${version}.exe
+mac:
+  target: dmg
+linux:
+  target: AppImage

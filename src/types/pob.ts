@@ -174,3 +174,42 @@ export interface SampleBuildMeta {
   archetype: string;
   summary: string;
 }
+
+export type AiProvider = 'gemini' | 'ollama';
+
+export interface AppSettingsPublic {
+  provider: AiProvider;
+  ollamaUrl: string;
+  ollamaModel: string;
+  pobBuildsDir: string;
+  autoWatchBuilds: boolean;
+  isElectron: boolean;
+  hasServerGeminiKey: boolean;
+  hasDesktopGeminiKey: boolean;
+}
+
+export interface LocalBuildFile {
+  fileName: string;
+  relativePath: string;
+  displayName: string;
+  modifiedAt: string;
+  sizeBytes: number;
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  sizeBytes: number;
+  modifiedAt?: string;
+  parameterSize?: string;
+}
+
+declare global {
+  interface Window {
+    exileForgeDesktop?: {
+      isElectron: boolean;
+      platform: string;
+      selectBuildsFolder: () => Promise<string | null>;
+    };
+  }
+}
+

@@ -1,21 +1,39 @@
 import 'dotenv/config';
 import express from 'express';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { decodePoBCode, parsePoBXml } from './server/pobParser.ts';
-import { SAMPLE_BUILDS_META, SAMPLE_BUILDS_XML } from './server/sampleBuilds.ts';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  getPublicSettings,
+  getRuntimeSettings,
+  loadDesktopSettingsFromDisk,
+  updateRuntimeSettings,
+} from './server/desktopConfig.ts';
 import {
   analyzeBuildWithAI,
   craftPoBItemWithAI,
   formatFriendlyGeminiError,
   streamBuildChat,
 } from './server/geminiService.ts';
+import {
+  listLocalPoBBuilds,
+  loadLocalPoBBuild,
+  localBuildsWatcher,
+} from './server/localBuildsWatcher.ts';
+import {
+  analyzeBuildWithOllama,
+  craftPoBItemWithOllama,
+  listOllamaModels,
+  streamBuildChatWithOllama,
+} from './server/ollamaService.ts';
+import { decodePoBCode, parsePoBXml } from './server/pobParser.ts';
+import { SAMPLE_BUILDS_META, SAMPLE_BUILDS_XML } from './server/sampleBuilds.ts';
 import type { ChatMessage, ParsedBuild } from './src/types/pob.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT || 3000);
 const MAX_REMOTE_BYTES = 2 * 1024 * 1024; // 2 MB cap for fetched paste payloads
 
 const ALLOWED_PASTE_HOSTS = new Set([
@@ -90,7 +108,9 @@ async function fetchPoBFromSafeUrl(rawUrl: string): Promise<{ code: string; labe
   });
 
   if (!response.ok) {
-    throw new Error(`Не удалось загрузить билд по ссылке (HTTP ${response.status}). Проверьте, что ссылка публичная.`);
+    throw new Error(
+      `Не удалось загрузить билд по ссылке (HTTP ${response.status}). Проверьте, что ссылка публичная.`
+    );
   }
 
   const contentLength = Number(response.headers.get('content-length') || '0');
@@ -106,8 +126,12 @@ async function fetchPoBFromSafeUrl(rawUrl: string): Promise<{ code: string; labe
   return { code: text.trim(), label };
 }
 
-function mapGeminiError(err: unknown): { status: number; error: string } {
+function mapAiError(err: unknown): { status: number; error: string } {
   const raw = err instanceof Error ? err.message : String(err);
+  const settings = getRuntimeSettings();
+  if (settings.provider === 'ollama') {
+    return { status: 502, error: raw || 'Ошибка локальной модели Ollama.' };
+  }
   const error = formatFriendlyGeminiError(err);
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
     return { status: 403, error };
@@ -121,14 +145,92 @@ function mapGeminiError(err: unknown): { status: number; error: string } {
   return { status: 500, error };
 }
 
-async function startServer() {
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  distDir?: string;
+  isProduction?: boolean;
+}
+
+export async function startExileForgeServer(
+  options: StartServerOptions = {}
+): Promise<{ server: Server; port: number }> {
+  loadDesktopSettingsFromDisk();
+  const initialSettings = getRuntimeSettings();
+  localBuildsWatcher.configure(initialSettings.pobBuildsDir, initialSettings.autoWatchBuilds);
+
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, isElectron: process.env.EXILEFORGE_ELECTRON === '1' });
   });
 
+  // Settings & AI provider routes
+  app.get('/api/settings', (_req, res) => {
+    res.json({ settings: getPublicSettings() });
+  });
+
+  app.post('/api/settings', (req, res) => {
+    try {
+      const updated = updateRuntimeSettings({
+        provider: req.body?.provider,
+        ollamaUrl: req.body?.ollamaUrl,
+        ollamaModel: req.body?.ollamaModel,
+        pobBuildsDir: req.body?.pobBuildsDir,
+        autoWatchBuilds: req.body?.autoWatchBuilds,
+        desktopGeminiApiKey: req.body?.desktopGeminiApiKey,
+        clearDesktopGeminiKey: Boolean(req.body?.clearDesktopGeminiKey),
+      });
+      localBuildsWatcher.configure(updated.pobBuildsDir, updated.autoWatchBuilds);
+      res.json({ settings: updated });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Не удалось сохранить настройки.',
+      });
+    }
+  });
+
+  app.post('/api/ollama/models', async (req, res) => {
+    try {
+      const requestedUrl =
+        typeof req.body?.ollamaUrl === 'string' && req.body.ollamaUrl.trim()
+          ? req.body.ollamaUrl.trim()
+          : getRuntimeSettings().ollamaUrl;
+      const models = await listOllamaModels(requestedUrl);
+      res.json({ models });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Не удалось получить список моделей Ollama.',
+      });
+    }
+  });
+
+  // Local Path of Building Builds folder routes
+  app.get('/api/local-builds', (_req, res) => {
+    const { pobBuildsDir } = getRuntimeSettings();
+    const listing = listLocalPoBBuilds(pobBuildsDir);
+    res.json(listing);
+  });
+
+  app.post('/api/local-builds/load', (req, res) => {
+    try {
+      const relativePath = typeof req.body?.relativePath === 'string' ? req.body.relativePath : '';
+      const { pobBuildsDir } = getRuntimeSettings();
+      const build = loadLocalPoBBuild(pobBuildsDir, relativePath);
+      res.json({ build });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Не удалось загрузить локальный билд PoB.',
+      });
+    }
+  });
+
+  app.get('/api/local-builds/events', (_req, res) => {
+    localBuildsWatcher.addClient(res);
+  });
+
+  // Demo & manual import routes
   app.get('/api/samples', (_req, res) => {
     res.json({ samples: SAMPLE_BUILDS_META });
   });
@@ -167,7 +269,6 @@ async function startServer() {
         xml = decodePoBCode(fetched.code);
         source = fetched.label;
       } else if (code) {
-        // Auto-detect if the user pasted a pobb.in/pastebin URL directly into the code field
         if (/^https?:\/\//i.test(code)) {
           const fetched = await fetchPoBFromSafeUrl(code);
           xml = decodePoBCode(fetched.code);
@@ -190,6 +291,7 @@ async function startServer() {
     }
   });
 
+  // AI routes (dispatched dynamically to Gemini API or local Ollama)
   app.post('/api/ai/analyze', async (req, res) => {
     try {
       const build = req.body?.build as ParsedBuild | undefined;
@@ -201,10 +303,15 @@ async function startServer() {
         return;
       }
 
-      const audit = await analyzeBuildWithAI(build, budget, goal);
+      const settings = getRuntimeSettings();
+      const audit =
+        settings.provider === 'ollama'
+          ? await analyzeBuildWithOllama(build, budget, goal, settings.ollamaUrl, settings.ollamaModel)
+          : await analyzeBuildWithAI(build, budget, goal);
+
       res.json({ audit });
     } catch (err) {
-      const mapped = mapGeminiError(err);
+      const mapped = mapAiError(err);
       res.status(mapped.status).json({ error: mapped.error });
     }
   });
@@ -221,10 +328,22 @@ async function startServer() {
         return;
       }
 
-      const result = await craftPoBItemWithAI(build, slot, budget, requirements);
+      const settings = getRuntimeSettings();
+      const result =
+        settings.provider === 'ollama'
+          ? await craftPoBItemWithOllama(
+              build,
+              slot,
+              budget,
+              requirements,
+              settings.ollamaUrl,
+              settings.ollamaModel
+            )
+          : await craftPoBItemWithAI(build, slot, budget, requirements);
+
       res.json({ result });
     } catch (err) {
-      const mapped = mapGeminiError(err);
+      const mapped = mapAiError(err);
       res.status(mapped.status).json({ error: mapped.error });
     }
   });
@@ -257,10 +376,22 @@ async function startServer() {
       return;
     }
 
-    await streamBuildChat(build, sanitizedMessages, res);
+    const settings = getRuntimeSettings();
+    if (settings.provider === 'ollama') {
+      await streamBuildChatWithOllama(
+        build,
+        sanitizedMessages,
+        settings.ollamaUrl,
+        settings.ollamaModel,
+        res
+      );
+    } else {
+      await streamBuildChat(build, sanitizedMessages, res);
+    }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isProd = options.isProduction ?? process.env.NODE_ENV === 'production';
+  if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -268,19 +399,34 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = options.distDir || path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ExileForge server listening on http://0.0.0.0:${PORT}`);
+  const listenPort = options.port ?? Number(process.env.PORT || 3000);
+  const listenHost = options.host ?? process.env.HOST ?? '0.0.0.0';
+
+  return new Promise((resolve, reject) => {
+    const server = app.listen(listenPort, listenHost, () => {
+      const addr = server.address() as AddressInfo | null;
+      const boundPort = addr?.port ?? listenPort;
+      console.log(`ExileForge server listening on http://${listenHost}:${boundPort}`);
+      resolve({ server, port: boundPort });
+    });
+    server.on('error', reject);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+// Auto-start when invoked directly (tsx server.ts / node server.ts), not when imported by Electron
+const isDirectExecution =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectExecution) {
+  startExileForgeServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
