@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #0b0d11;
+    color: #e6e2d8;
+    letter-spacing: 0.008em;
+  }
+
+  h1, h2, .font-display {
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle dark custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0b0d11;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #252b37;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #394254;
+}
+
+/* Markdown prose formatting inside AI advisor */
+.advisor-prose p {
+  margin-bottom: 0.65rem;
+  line-height: 1.6;
+}
+
+.advisor-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.advisor-prose ul,
+.advisor-prose ol {
+  margin: 0.5rem 0 0.75rem 1.15rem;
+}
+
+.advisor-prose ul {
+  list-style-type: disc;
+}
+
+.advisor-prose ol {
+  list-style-type: decimal;
+}
+
+.advisor-prose li {
+  margin-bottom: 0.3rem;
+  line-height: 1.55;
+}
+
+.advisor-prose strong {
+  color: #f3ead8;
+  font-weight: 600;
+}
+
+.advisor-prose h3,
+.advisor-prose h4 {
+  color: #e2be82;
+  font-weight: 600;
+  margin-top: 0.9rem;
+  margin-bottom: 0.4rem;
+}
+
+.advisor-prose code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  background-color: #1a202c;
+  color: #e6c687;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+}

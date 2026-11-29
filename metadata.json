@@ -1,0 +1,6 @@
+{
+  "name": "ExileForge — PoB Ассистент для PoE 1",
+  "description": "Интерактивный анализатор билдов Path of Building и ИИ-советник для Path of Exile 1: импорт кодов PoB, pobb.in и XML, разбор экипировки и камней, план апгрейдов и генерация предметов для Create Custom.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
