@@ -13,7 +13,7 @@ if errorlevel 1 (
 )
 
 echo [1/2] Installing dependencies...
-call npm install
+call npm install --legacy-peer-deps
 if errorlevel 1 (
   echo [ERROR] npm install failed.
   pause
