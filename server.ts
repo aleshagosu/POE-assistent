@@ -50,7 +50,8 @@ import {
   generateSmartWeightsForSlot,
   searchMarketUpgrades,
 } from './server/tradeService.ts';
-import { decodePoBCode, parsePoBXml } from './server/pobParser.ts';
+import { decodePoBCode, generateDiagnostics, parsePoBXml } from './server/pobParser.ts';
+import { pobEngine, resolveXmlFromRequest } from './server/pobEngineService.ts';
 import { SAMPLE_BUILDS_META, SAMPLE_BUILDS_XML } from './server/sampleBuilds.ts';
 import type { ChatMessage, EconomyCategory, ParsedBuild } from './src/types/pob.ts';
 
@@ -199,6 +200,17 @@ export async function startExileForgeServer(
       console.warn('[ExileForge Economy] Startup economy sync failed:', err);
     });
 
+  // Warm up headless Path of Building LuaJIT engine in the background if installed/cached
+  void pobEngine
+    .warmUp()
+    .then(() => {
+      const st = pobEngine.getStatus();
+      console.log(`[ExileForge PoB Engine] ${st.summaryMessage}`);
+    })
+    .catch((err) => {
+      console.warn('[ExileForge PoB Engine] Startup warm-up skipped:', err);
+    });
+
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
@@ -260,6 +272,90 @@ export async function startExileForgeServer(
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Не удалось получить геометрию дерева PoB.',
+      });
+    }
+  });
+
+  // Headless Path of Building LuaJIT Calculation Engine routes
+  app.get('/api/pob-engine/status', (_req, res) => {
+    res.json({ status: pobEngine.getStatus() });
+  });
+
+  app.post('/api/pob-engine/sync', async (_req, res) => {
+    try {
+      const status = await pobEngine.syncFromGitHub();
+      res.json({ status });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Не удалось скачать или обновить движок Path of Building с GitHub.',
+        status: pobEngine.getStatus(),
+      });
+    }
+  });
+
+  app.post('/api/pob-engine/recalculate', async (req, res) => {
+    try {
+      const xml = resolveXmlFromRequest({ pobCode: req.body?.pobCode, xml: req.body?.xml });
+      const name = typeof req.body?.name === 'string' ? req.body.name.slice(0, 120) : undefined;
+      const result = await pobEngine.recalculateBuild(xml, name);
+      const parsedMeta = parsePoBXml(xml);
+      const isCI = Boolean(
+        parsedMeta.isChaosInoculation ||
+          Math.round(result.stats.life) === 1 ||
+          (result.stats.chaosRes ?? 0) >= 100
+      );
+      const diagnostics = generateDiagnostics(
+        result.stats,
+        parsedMeta.equipment,
+        parsedMeta.flasks,
+        parsedMeta.skills,
+        parsedMeta.level,
+        isCI
+      );
+      res.json({ result: { ...result, isChaosInoculation: isCI, diagnostics } });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Ошибка пересчёта билда в движке PoB.',
+      });
+    }
+  });
+
+  app.post('/api/pob-engine/simulate-item', async (req, res) => {
+    try {
+      const xml = resolveXmlFromRequest({ pobCode: req.body?.pobCode, xml: req.body?.xml });
+      const slot = typeof req.body?.slot === 'string' ? req.body.slot : 'Ring 1';
+      const itemText = typeof req.body?.itemText === 'string' ? req.body.itemText : '';
+      const socketNodeId =
+        typeof req.body?.socketNodeId === 'string' ? req.body.socketNodeId : undefined;
+      const includeExportCode = Boolean(req.body?.includeExportCode);
+
+      const simulation = await pobEngine.simulateItemSwap({
+        xml,
+        slot,
+        itemText,
+        socketNodeId,
+        includeExportCode,
+      });
+      res.json({ simulation });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Ошибка симуляции предмета в движке PoB.',
+      });
+    }
+  });
+
+  app.post('/api/pob-engine/simulate-node', async (req, res) => {
+    try {
+      const xml = resolveXmlFromRequest({ pobCode: req.body?.pobCode, xml: req.body?.xml });
+      const nodeId = String(req.body?.nodeId ?? '').trim();
+      const simulation = await pobEngine.simulateNodeToggle({ xml, nodeId });
+      res.json({ simulation });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Ошибка расчёта нода дерева в движке PoB.',
       });
     }
   });
@@ -407,12 +503,17 @@ export async function startExileForgeServer(
         ollamaUrl: req.body?.ollamaUrl,
         ollamaModel: req.body?.ollamaModel,
         pobBuildsDir: req.body?.pobBuildsDir,
+        pobEngineDir: req.body?.pobEngineDir,
         autoWatchBuilds: req.body?.autoWatchBuilds,
         desktopGeminiApiKey: req.body?.desktopGeminiApiKey,
         clearDesktopGeminiKey: Boolean(req.body?.clearDesktopGeminiKey),
         poeSessId: req.body?.poeSessId,
         clearPoeSessId: Boolean(req.body?.clearPoeSessId),
       });
+      if (typeof req.body?.pobEngineDir === 'string') {
+        pobEngine.shutdown();
+        void pobEngine.warmUp();
+      }
       localBuildsWatcher.configure(updated.pobBuildsDir, updated.autoWatchBuilds);
       res.json({ settings: updated });
     } catch (err) {
@@ -688,16 +789,26 @@ export async function startExileForgeServer(
     }
 
     const settings = getRuntimeSettings();
-    if (settings.provider === 'ollama') {
-      await streamBuildChatWithOllama(
-        build,
-        sanitizedMessages,
-        settings.ollamaUrl,
-        settings.ollamaModel,
-        res
-      );
-    } else {
-      await streamBuildChat(build, sanitizedMessages, res);
+    try {
+      if (settings.provider === 'ollama') {
+        await streamBuildChatWithOllama(
+          build,
+          sanitizedMessages,
+          settings.ollamaUrl,
+          settings.ollamaModel,
+          res
+        );
+      } else {
+        await streamBuildChat(build, sanitizedMessages, res);
+      }
+    } catch (err) {
+      const mapped = mapAiError(err);
+      if (!res.headersSent) {
+        res.status(mapped.status).json({ error: mapped.error });
+      } else if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ error: mapped.error })}\n\n`);
+        res.end();
+      }
     }
   });
 
@@ -770,9 +881,15 @@ export async function startExileForgeServer(
       console.log(`ExileForge server listening on http://${listenHost}:${boundPort}`);
       resolve({ server, port: boundPort });
     });
+    server.on('close', () => {
+      pobEngine.shutdown();
+    });
     server.on('error', reject);
   });
 }
+
+process.once('SIGTERM', () => pobEngine.shutdown());
+process.once('SIGINT', () => pobEngine.shutdown());
 
 // Auto-start when invoked directly (tsx server.ts / node server.ts), not when imported by Electron
 const isDirectExecution =

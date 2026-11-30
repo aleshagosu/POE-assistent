@@ -3,7 +3,9 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Cpu,
   Database,
+  Download,
   FolderOpen,
   KeyRound,
   Loader2,
@@ -19,6 +21,7 @@ import type {
   GameDataSyncStatus,
   GeminiTestResult,
   OllamaModelInfo,
+  PoBEngineStatus,
 } from '../types/pob';
 
 interface SettingsModalProps {
@@ -28,8 +31,11 @@ interface SettingsModalProps {
   localFilesCount: number;
   gameDataStatus: GameDataSyncStatus | null;
   economyStatus: EconomyStatus | null;
+  pobEngineStatus: PoBEngineStatus | null;
   checkingGameData: boolean;
+  syncingPoBEngine: boolean;
   onSyncGameData: (force: boolean) => Promise<void>;
+  onSyncPoBEngine: () => Promise<void>;
   onClose: () => void;
   onSettingsSaved: (updated: AppSettingsPublic) => void;
 }
@@ -47,8 +53,11 @@ export function SettingsModal({
   localFilesCount,
   gameDataStatus,
   economyStatus,
+  pobEngineStatus,
   checkingGameData,
+  syncingPoBEngine,
   onSyncGameData,
+  onSyncPoBEngine,
   onClose,
   onSettingsSaved,
 }: SettingsModalProps) {
@@ -57,6 +66,7 @@ export function SettingsModal({
   const [ollamaUrl, setOllamaUrl] = useState('http://localhost:11434');
   const [ollamaModel, setOllamaModel] = useState('qwen2.5:14b');
   const [pobBuildsDir, setPobBuildsDir] = useState('');
+  const [pobEngineDir, setPobEngineDir] = useState('');
   const [autoWatchBuilds, setAutoWatchBuilds] = useState(true);
   const [desktopKeyInput, setDesktopKeyInput] = useState('');
   const [poeSessIdInput, setPoeSessIdInput] = useState('');
@@ -81,6 +91,7 @@ export function SettingsModal({
     setOllamaUrl(settings.ollamaUrl);
     setOllamaModel(settings.ollamaModel);
     setPobBuildsDir(settings.pobBuildsDir);
+    setPobEngineDir(settings.pobEngineDir || '');
     setAutoWatchBuilds(settings.autoWatchBuilds);
     setDesktopKeyInput('');
     setPoeSessIdInput('');
@@ -173,6 +184,7 @@ export function SettingsModal({
         ollamaUrl,
         ollamaModel,
         pobBuildsDir,
+        pobEngineDir: pobEngineDir.trim(),
         autoWatchBuilds,
       };
       if (isElectron && opts?.clearGemini) {
@@ -715,6 +727,107 @@ export function SettingsModal({
                   <Trash2 className="w-4 h-4" />
                 </button>
               )}
+            </div>
+          </section>
+
+          {/* Path of Building Calculation Engine Section */}
+          <section className="space-y-3.5 pt-4 border-t border-[#1E2430]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#EFE9DC] flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-[#C89B54]" />
+                <span>5. Движок расчётов Path of Building (GitHub + LuaJIT)</span>
+              </h3>
+              <button
+                type="button"
+                disabled={syncingPoBEngine}
+                onClick={() => void onSyncPoBEngine()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2F3748] bg-[#161B25] hover:border-[#C89B54] disabled:opacity-50 text-xs font-medium text-[#E6E2D8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {syncingPoBEngine ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C89B54]" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 text-[#C89B54]" />
+                )}
+                <span>{syncingPoBEngine ? 'Загрузка с GitHub...' : 'Скачать / Обновить PoB'}</span>
+              </button>
+            </div>
+
+            <p className="text-[11px] text-[#8D95A6] leading-relaxed">
+              Запускает настоящий расчётный движок{' '}
+              <span className="font-mono text-[#D5CFC2]">PathOfBuildingCommunity/PathOfBuilding</span>{' '}
+              (HeadlessWrapper + LuaJIT) для точного расчёта ΔDPS, ΔEHP, проверки капов резистов/маны,
+              симуляции скрафченных и рыночных вещей, нодов дерева и экспорта обновлённого PoB-кода.
+            </p>
+
+            {pobEngineStatus ? (
+              <div
+                className={`p-3 rounded-lg border text-xs space-y-1.5 ${
+                  pobEngineStatus.available
+                    ? 'border-[#25543E] bg-[#102219] text-[#A2E8C4]'
+                    : 'border-[#614A1E] bg-[#211A0E] text-[#F2D399]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium">
+                    {pobEngineStatus.available ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-[#52D69A]" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 text-[#EAB308]" />
+                    )}
+                    <span>
+                      {pobEngineStatus.available
+                        ? `Движок активен · PoB v${pobEngineStatus.pobVersion || '2.69'}`
+                        : 'Движок PoB не запущен (используется быстрая эвристика)'}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] opacity-90 shrink-0">
+                    {pobEngineStatus.running ? 'Worker: ON' : pobEngineStatus.available ? 'Готов' : 'OFF'}
+                  </span>
+                </div>
+
+                <div className="text-[11px] font-mono opacity-85 space-y-0.5">
+                  <div>
+                    Источник:{' '}
+                    {pobEngineStatus.pobSource === 'github_cache'
+                      ? 'GitHub PathOfBuildingCommunity'
+                      : pobEngineStatus.pobSource === 'local_install'
+                        ? 'Локальный Path of Building'
+                        : pobEngineStatus.pobSource === 'custom'
+                          ? 'Пользовательская папка'
+                          : 'Не найден'}
+                    {pobEngineStatus.treeVersion ? ` · Tree ${pobEngineStatus.treeVersion}` : ''}
+                    {pobEngineStatus.repoCommit ? ` (${pobEngineStatus.repoCommit})` : ''}
+                  </div>
+                  <div>
+                    LuaJIT:{' '}
+                    {pobEngineStatus.luajitPath
+                      ? pobEngineStatus.luajitVersion || 'Найден'
+                      : 'Не найден (на Windows поместите luajit.exe в PATH или pob-runtime/luajit.exe)'}
+                  </div>
+                  {pobEngineStatus.lastError && (
+                    <div className="text-[#F3B1B1]">Детали: {pobEngineStatus.lastError}</div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="p-3 rounded-lg border border-[#222836] bg-[#0D1017] text-xs text-[#8D95A6] flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C89B54]" />
+                <span>Проверка движка Path of Building...</span>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label htmlFor="pob-engine-dir" className="block text-xs text-[#949BAA]">
+                Путь к установленному Path of Building (опционально — обычно находится сам или качается с GitHub)
+              </label>
+              <input
+                id="pob-engine-dir"
+                type="text"
+                value={pobEngineDir}
+                onChange={(e) => setPobEngineDir(e.target.value)}
+                placeholder="Оставьте пустым для автопоиска или укажите, напр. C:\ProgramData\Path of Building"
+                className="w-full rounded-lg border border-[#283040] bg-[#0B0D11] px-3 py-2 font-mono text-xs text-[#E6E2D8] placeholder:text-[#5B6375] focus:outline-none focus:border-[#C89B54]"
+              />
             </div>
           </section>
 

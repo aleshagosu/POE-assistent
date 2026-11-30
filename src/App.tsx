@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Coins,
+  Cpu,
   Database,
   FilePlus2,
   FolderSync,
@@ -23,12 +24,15 @@ import {
 import type {
   AiAuditResult,
   AppSettingsPublic,
+  BuildDiagnostic,
+  BuildStats,
   ChatMessage,
   EconomyStatus,
   GameDataSyncStatus,
   LocalBuildFile,
   ParsedBuild,
   ParsedItem,
+  PoBEngineStatus,
   SampleBuildMeta,
 } from './types/pob';
 import { formatDps, translateSlot } from './utils/formatters';
@@ -115,6 +119,8 @@ export default function App() {
 
   const [gameDataStatus, setGameDataStatus] = useState<GameDataSyncStatus | null>(null);
   const [economyStatus, setEconomyStatus] = useState<EconomyStatus | null>(null);
+  const [pobEngineStatus, setPoBEngineStatus] = useState<PoBEngineStatus | null>(null);
+  const [syncingPoBEngine, setSyncingPoBEngine] = useState(false);
   const [checkingGameData, setCheckingGameData] = useState(false);
   const [gameDataBannerDismissed, setGameDataBannerDismissed] = useState(false);
 
@@ -212,6 +218,45 @@ export default function App() {
     });
   }, []);
 
+  const refreshPoBEngineStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/pob-engine/status');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.status) {
+        setPoBEngineStatus(data.status as PoBEngineStatus);
+      }
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
+  const handleSyncPoBEngine = useCallback(async () => {
+    setSyncingPoBEngine(true);
+    try {
+      const res = await fetch('/api/pob-engine/sync', { method: 'POST' });
+      const data = await res.json();
+      if (data.status) {
+        setPoBEngineStatus(data.status as PoBEngineStatus);
+      }
+      if (res.ok && data.status) {
+        setSyncNotice(
+          data.status.summaryMessage ||
+            `Движок Path of Building ${data.status.pobVersion ? `v${data.status.pobVersion} ` : ''}обновлён с GitHub`
+        );
+        setTimeout(() => setSyncNotice(null), 4500);
+      } else if (data.error) {
+        setSyncNotice(data.error);
+        setTimeout(() => setSyncNotice(null), 5000);
+      }
+    } catch (err) {
+      setSyncNotice(err instanceof Error ? err.message : 'Ошибка обновления движка PoB с GitHub.');
+      setTimeout(() => setSyncNotice(null), 5000);
+    } finally {
+      setSyncingPoBEngine(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetch('/api/samples')
       .then((res) => res.json())
@@ -228,8 +273,9 @@ export default function App() {
       .catch(() => {});
 
     void refreshLocalBuilds();
+    void refreshPoBEngineStatus();
     void syncGameData(false);
-  }, [refreshLocalBuilds, syncGameData]);
+  }, [refreshLocalBuilds, refreshPoBEngineStatus, syncGameData]);
 
   // Live SSE auto-sync when user presses Ctrl+S in Path of Building
   useEffect(() => {
@@ -577,8 +623,44 @@ export default function App() {
           </div>
         </div>
 
-        {/* Sidebar Footer: Game Data Status + AI Provider & Settings Button */}
+        {/* Sidebar Footer: PoB Engine + Game Data Status + AI Provider & Settings Button */}
         <div className="p-3 border-t border-[#1C212D] space-y-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsOpen(true);
+              setMobileMenuOpen(false);
+            }}
+            title="Настройки встроенного движка расчётов Path of Building (GitHub + LuaJIT)"
+            className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-[#1E2430] bg-[#0D1017] hover:border-[#2F3748] text-[11px] transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0 text-[#9DA5B4]">
+              {syncingPoBEngine ? (
+                <Loader2 className="w-3 h-3 animate-spin text-[#C89B54] shrink-0" />
+              ) : pobEngineStatus?.available ? (
+                <Cpu className="w-3 h-3 text-[#52D69A] shrink-0" />
+              ) : (
+                <Cpu className="w-3 h-3 text-[#848B9B] shrink-0" />
+              )}
+              <span className="truncate">
+                {syncingPoBEngine
+                  ? 'Обновление PoB...'
+                  : pobEngineStatus?.available
+                    ? `PoB Engine v${pobEngineStatus.pobVersion || '2.69'}`
+                    : 'PoB Engine (выкл)'}
+              </span>
+            </span>
+            {pobEngineStatus && !syncingPoBEngine && (
+              <span
+                className={`shrink-0 font-mono text-[10px] ${
+                  pobEngineStatus.available ? 'text-[#6EE7B7]' : 'text-[#848B9B]'
+                }`}
+              >
+                {pobEngineStatus.available ? 'LuaJIT' : 'настр.'}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -815,6 +897,27 @@ export default function App() {
                   <OverviewTab
                     build={activeBuild}
                     audit={auditsByBuild[activeBuild.id] || null}
+                    pobEngineAvailable={Boolean(pobEngineStatus?.available)}
+                    onStatsRecalculated={(
+                      recalcStats: BuildStats,
+                      isCI: boolean,
+                      mainSkillName?: string,
+                      diagnostics?: BuildDiagnostic[]
+                    ) => {
+                      setBuilds((prev) =>
+                        prev.map((b) =>
+                          b.id === activeBuild.id
+                            ? normalizeSavedBuild({
+                                ...b,
+                                stats: recalcStats,
+                                isChaosInoculation: isCI,
+                                mainSkillName: mainSkillName || b.mainSkillName,
+                                diagnostics: diagnostics ?? b.diagnostics,
+                              })
+                            : b
+                        )
+                      );
+                    }}
                     onAuditUpdate={(audit) =>
                       setAuditsByBuild((prev) => ({ ...prev, [activeBuild.id]: audit }))
                     }
@@ -890,12 +993,16 @@ export default function App() {
         localFilesCount={localFiles.length}
         gameDataStatus={gameDataStatus}
         economyStatus={economyStatus}
+        pobEngineStatus={pobEngineStatus}
         checkingGameData={checkingGameData}
+        syncingPoBEngine={syncingPoBEngine}
         onSyncGameData={syncGameData}
+        onSyncPoBEngine={handleSyncPoBEngine}
         onClose={() => setSettingsOpen(false)}
         onSettingsSaved={(updated) => {
           setSettings(updated);
           void refreshLocalBuilds();
+          void refreshPoBEngineStatus();
         }}
       />
     </div>

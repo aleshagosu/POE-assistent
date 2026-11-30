@@ -177,6 +177,8 @@ export interface ParsedBuild {
   config: ConfigInput[];
   notes: string;
   diagnostics: BuildDiagnostic[];
+  /** Compact zlib+base64 Path of Building share code for exact headless PoB simulations */
+  pobCode?: string;
 }
 
 export interface UpgradeRecommendation {
@@ -253,6 +255,7 @@ export interface AppSettingsPublic {
   ollamaUrl: string;
   ollamaModel: string;
   pobBuildsDir: string;
+  pobEngineDir?: string;
   autoWatchBuilds: boolean;
   isElectron: boolean;
   hasServerGeminiKey: boolean;
@@ -378,8 +381,85 @@ export interface StatImpactEstimate {
   ehpPercent: number;
   lifeDelta: number;
   esDelta: number;
+  physMaxHitDelta?: number;
   hasImpact: boolean;
   notes: string[];
+  /** True when calculated by the real Path of Building LuaJIT engine instead of heuristic approximation */
+  isExactPoB?: boolean;
+  constraintWarnings?: string[];
+}
+
+export interface PoBConstraintViolation {
+  severity: 'critical' | 'warning';
+  code: string;
+  message: string;
+}
+
+export interface PoBEngineStatus {
+  available: boolean;
+  running: boolean;
+  syncing: boolean;
+  luajitPath: string | null;
+  luajitVersion?: string;
+  pobSrcDir: string | null;
+  pobSource: 'github_cache' | 'local_install' | 'custom' | 'missing';
+  pobVersion?: string;
+  treeVersion?: string;
+  repoCommit?: string;
+  bootMs?: number;
+  lastError?: string;
+  summaryMessage: string;
+}
+
+export interface PoBStatsDelta {
+  dpsDelta: number;
+  dpsPercent: number;
+  ehpDelta: number;
+  ehpPercent: number;
+  lifeDelta: number;
+  esDelta: number;
+  physMaxHitDelta: number;
+  fireResDelta: number;
+  coldResDelta: number;
+  lightningResDelta: number;
+  chaosResDelta: number;
+  strDelta: number;
+  dexDelta: number;
+  intDelta: number;
+  manaUnreservedDelta: number;
+  suppressionDelta: number;
+  blockDelta: number;
+}
+
+export interface PoBItemSimulationResult {
+  ok: boolean;
+  pobVersion?: string;
+  slotUsed: string;
+  itemName?: string;
+  itemBase?: string;
+  elapsedMs: number;
+  before: BuildStats;
+  after: BuildStats;
+  delta: PoBStatsDelta;
+  violations: PoBConstraintViolation[];
+  exportedPoBCode?: string;
+  error?: string;
+}
+
+export interface PoBNodeSimulationResult {
+  ok: boolean;
+  pobVersion?: string;
+  nodeId: string;
+  nodeName: string;
+  wasAllocated: boolean;
+  pathLength: number;
+  elapsedMs: number;
+  before: BuildStats;
+  after: BuildStats;
+  delta: PoBStatsDelta;
+  pathDelta?: PoBStatsDelta;
+  violations: PoBConstraintViolation[];
+  error?: string;
 }
 
 export type TradeStatusOption = 'securable' | 'available' | 'online' | 'any';

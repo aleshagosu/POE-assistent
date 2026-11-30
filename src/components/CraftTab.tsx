@@ -2,19 +2,23 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
   ClipboardPaste,
   Coins,
+  Cpu,
   Dice5,
+  Download,
   Hammer,
   Layers,
   Loader2,
   ShoppingBag,
   X,
 } from 'lucide-react';
-import type { CraftItemResult, ParsedBuild } from '../types/pob';
-import { postAiWithKeepalive } from '../utils/api';
+import type { CraftItemResult, ParsedBuild, PoBItemSimulationResult } from '../types/pob';
+import { parseJsonSafely, postAiWithKeepalive } from '../utils/api';
 import { translateSlot } from '../utils/formatters';
+import { formatSignedCompact, formatSignedPct } from '../utils/impactEstimator';
 import { parsePastedReferenceItem } from '../utils/pastedItemParser';
 import { PoBItemCard } from './PoBItemCard';
 
@@ -58,12 +62,30 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CraftItemResult | null>(null);
+  const [simLoading, setSimLoading] = useState(false);
+  const [simResult, setSimResult] = useState<PoBItemSimulationResult | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
+  const [exportingCode, setExportingCode] = useState(false);
+  const [exportedCopied, setExportedCopied] = useState(false);
 
   useEffect(() => {
     if (initialSlot) {
       setSlot(initialSlot);
     }
   }, [initialSlot]);
+
+  useEffect(() => {
+    setResult(null);
+    setSimResult(null);
+    setSimError(null);
+    setExportedCopied(false);
+  }, [build.id]);
+
+  useEffect(() => {
+    setSimResult(null);
+    setSimError(null);
+    setExportedCopied(false);
+  }, [build.pobCode]);
 
   useEffect(() => {
     if (!loading) {
@@ -111,9 +133,74 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
     build.flasks.find((i) => i.slot === slot) ||
     build.jewels.find((i) => i.slot === slot);
 
+  const runPoBSimulation = async (
+    targetSlot: string,
+    itemText: string,
+    includeExportCode = false
+  ): Promise<PoBItemSimulationResult | null> => {
+    if (!build.pobCode || !itemText.trim()) return null;
+    if (includeExportCode) {
+      setExportingCode(true);
+    } else {
+      setSimLoading(true);
+      setSimError(null);
+    }
+    try {
+      const res = await fetch('/api/pob-engine/simulate-item', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pobCode: build.pobCode,
+          slot: targetSlot,
+          socketNodeId: currentItem?.socketNodeId,
+          itemText,
+          includeExportCode,
+        }),
+      });
+      const data = await parseJsonSafely<{ simulation?: PoBItemSimulationResult; error?: string }>(
+        res,
+        'Ошибка симуляции в движке PoB'
+      );
+      if (data.simulation?.ok) {
+        setSimResult(data.simulation);
+        setSimError(null);
+        return data.simulation;
+      }
+      throw new Error(data.error || 'PoB не вернул результат расчёта.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Симуляция в PoB недоступна.';
+      setSimError(msg);
+      return null;
+    } finally {
+      if (includeExportCode) setExportingCode(false);
+      else setSimLoading(false);
+    }
+  };
+
+  const handleExportBuildWithItem = async () => {
+    if (!result?.pobCustomItem) return;
+    let code = simResult?.exportedPoBCode;
+    if (!code) {
+      const fresh = await runPoBSimulation(result.slot || slot, result.pobCustomItem, true);
+      code = fresh?.exportedPoBCode;
+    }
+    if (code) {
+      try {
+        await navigator.clipboard.writeText(code);
+        setExportedCopied(true);
+        setTimeout(() => setExportedCopied(false), 2500);
+      } catch {
+        // Ignore clipboard denial
+      }
+    }
+  };
+
   const handleGenerate = async () => {
     setLoading(true);
     setError(null);
+    setSimResult(null);
+    setSimError(null);
+    setExportedCopied(false);
     try {
       const data = await postAiWithKeepalive<{ result?: CraftItemResult }>(
         '/api/ai/craft-item',
@@ -124,6 +211,9 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
         throw new Error('Сервер вернул пустой результат крафта.');
       }
       setResult(data.result);
+      if (build.pobCode && data.result.pobCustomItem) {
+        void runPoBSimulation(data.result.slot || slot, data.result.pobCustomItem, false);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка генерации предмета.');
     } finally {
@@ -351,6 +441,177 @@ export function CraftTab({ build, initialSlot }: CraftTabProps) {
           )}
         </div>
       </div>
+
+      {/* Exact Path of Building Engine Simulation (Before -> After) */}
+      {result && build.pobCode && (
+        <section className="border border-[#283546] bg-[#101620] rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-[#6EE7B7]" />
+              <span className="text-xs font-semibold text-[#EFE9DC]">
+                Точный расчёт движка Path of Building
+                {simResult?.pobVersion ? ` v${simResult.pobVersion}` : ''}
+              </span>
+              {simResult && (
+                <span className="text-[10px] font-mono text-[#7D8596] tabular-nums">
+                  ({simResult.elapsedMs} мс · слот {simResult.slotUsed})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {simResult && (
+                <button
+                  type="button"
+                  disabled={exportingCode}
+                  onClick={() => void handleExportBuildWithItem()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#3B4B3A] bg-[#122019] hover:border-[#52D69A] text-[11px] font-medium text-[#9CE3BE] transition-colors cursor-pointer"
+                >
+                  {exportingCode ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : exportedCopied ? (
+                    <Check className="w-3.5 h-3.5 text-[#52D69A]" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {exportedCopied
+                      ? 'Код обновлённого билда скопирован!'
+                      : 'Скопировать билд с этой вещью (PoB-код)'}
+                  </span>
+                </button>
+              )}
+              {!simLoading && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runPoBSimulation(result.slot || slot, result.pobCustomItem, false)
+                  }
+                  className="px-2.5 py-1.5 rounded-lg border border-[#283040] bg-[#0B0D11] hover:border-[#C89B54] text-[11px] text-[#C8C2B5] cursor-pointer"
+                >
+                  Пересчитать
+                </button>
+              )}
+            </div>
+          </div>
+
+          {simLoading ? (
+            <div className="flex items-center gap-2 text-xs text-[#9AA3B5] py-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#6EE7B7]" />
+              <span>Примеряем сгенерированный предмет в реальном движке PoB...</span>
+            </div>
+          ) : simResult ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono text-xs tabular-nums">
+                <div className="rounded-lg border border-[#1E2736] bg-[#0B0F17] px-3 py-2">
+                  <div className="text-[10px] font-sans text-[#7D8596]">Изменение DPS</div>
+                  <div
+                    className={`text-sm font-semibold mt-0.5 ${
+                      simResult.delta.dpsDelta > 0
+                        ? 'text-[#6EE7B7]'
+                        : simResult.delta.dpsDelta < 0
+                          ? 'text-[#F87171]'
+                          : 'text-[#A0A8B8]'
+                    }`}
+                  >
+                    {formatSignedCompact(simResult.delta.dpsDelta)} (
+                    {formatSignedPct(simResult.delta.dpsPercent)})
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[#1E2736] bg-[#0B0F17] px-3 py-2">
+                  <div className="text-[10px] font-sans text-[#7D8596]">Effective Hit Pool</div>
+                  <div
+                    className={`text-sm font-semibold mt-0.5 ${
+                      simResult.delta.ehpDelta > 0
+                        ? 'text-[#7DD3FC]'
+                        : simResult.delta.ehpDelta < 0
+                          ? 'text-[#F87171]'
+                          : 'text-[#A0A8B8]'
+                    }`}
+                  >
+                    {formatSignedCompact(simResult.delta.ehpDelta)} (
+                    {formatSignedPct(simResult.delta.ehpPercent)})
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[#1E2736] bg-[#0B0F17] px-3 py-2">
+                  <div className="text-[10px] font-sans text-[#7D8596]">Phys Max Hit</div>
+                  <div
+                    className={`text-sm font-semibold mt-0.5 ${
+                      simResult.delta.physMaxHitDelta > 0
+                        ? 'text-[#A7F3D0]'
+                        : simResult.delta.physMaxHitDelta < 0
+                          ? 'text-[#F87171]'
+                          : 'text-[#A0A8B8]'
+                    }`}
+                  >
+                    {formatSignedCompact(simResult.delta.physMaxHitDelta)}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[#1E2736] bg-[#0B0F17] px-3 py-2">
+                  <div className="text-[10px] font-sans text-[#7D8596]">Life / ES</div>
+                  <div className="text-sm font-semibold mt-0.5 text-[#E6E2D8]">
+                    {!build.isChaosInoculation && simResult.delta.lifeDelta !== 0
+                      ? `${formatSignedCompact(simResult.delta.lifeDelta)} HP`
+                      : ''}
+                    {!build.isChaosInoculation &&
+                    simResult.delta.lifeDelta !== 0 &&
+                    simResult.delta.esDelta !== 0
+                      ? ' · '
+                      : ''}
+                    {simResult.delta.esDelta !== 0
+                      ? `${formatSignedCompact(simResult.delta.esDelta)} ES`
+                      : build.isChaosInoculation || simResult.delta.lifeDelta === 0
+                        ? '0'
+                        : ''}
+                  </div>
+                </div>
+              </div>
+
+              {/* Resistances & Attributes summary strip */}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[#9EA6B6]">
+                <span>
+                  Res (F/C/L/Ch):{' '}
+                  <span className="text-[#E6E2D8]">
+                    {Math.round(simResult.after.fireRes)}% / {Math.round(simResult.after.coldRes)}%
+                    / {Math.round(simResult.after.lightningRes)}% /{' '}
+                    {Math.round(simResult.after.chaosRes)}%
+                  </span>
+                </span>
+                <span>
+                  Мана своб.:{' '}
+                  <span
+                    className={
+                      simResult.after.manaUnreserved < 0 ? 'text-[#F87171]' : 'text-[#E6E2D8]'
+                    }
+                  >
+                    {Math.round(simResult.after.manaUnreserved)}
+                  </span>
+                </span>
+              </div>
+
+              {simResult.violations.length > 0 && (
+                <div className="rounded-lg border border-[#7F2D2D] bg-[#241214] px-3.5 py-2.5 space-y-1 text-xs text-[#F3B1B1]">
+                  <div className="font-semibold flex items-center gap-1.5 text-[#FCA5A5]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Внимание: замена нарушит ограничения билда</span>
+                  </div>
+                  {simResult.violations.map((v, idx) => (
+                    <div key={idx} className="text-[11px]">
+                      • {v.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : simError ? (
+            <div className="text-[11px] text-[#949BAA]">
+              Точный расчёт PoB не выполнен: {simError}
+            </div>
+          ) : null}
+        </section>
+      )}
 
       {/* Detailed Crafting Plan */}
       {result && (

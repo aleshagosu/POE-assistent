@@ -13,6 +13,8 @@ import {
   estimateItemSwapImpact,
 } from '../src/utils/impactEstimator.ts';
 import { getActivePoeSessId } from './desktopConfig.ts';
+import { pobEngine } from './pobEngineService.ts';
+import { decodePoBCode } from './pobParser.ts';
 
 const POE_TRADE_HOST = 'https://www.pathofexile.com';
 const FETCH_TIMEOUT_MS = 14000;
@@ -671,6 +673,40 @@ export async function searchMarketUpgrades(params: {
         impactDelta,
         pobCopyText: buildPoBCopyFromTradeItem(it),
       });
+    }
+
+    // Upgrade heuristic impact estimates with exact headless Path of Building calculations when available
+    if (listings.length > 0 && params.build.pobCode && pobEngine.isAvailable()) {
+      try {
+        const xml = decodePoBCode(params.build.pobCode);
+        const batchResults = await pobEngine.simulateItemsBatch({
+          xml,
+          slot: params.slot,
+          socketNodeId: currentItem?.socketNodeId,
+          items: listings.map((l) => ({ id: l.id, itemText: l.pobCopyText })),
+        });
+
+        for (const listing of listings) {
+          const sim = batchResults[listing.id];
+          if (!sim?.ok) continue;
+          const warnings = sim.violations.map((v) => v.message);
+          listing.impactDelta = {
+            dpsDelta: sim.delta.dpsDelta,
+            dpsPercent: sim.delta.dpsPercent,
+            ehpDelta: sim.delta.ehpDelta,
+            ehpPercent: sim.delta.ehpPercent,
+            lifeDelta: sim.delta.lifeDelta,
+            esDelta: sim.delta.esDelta,
+            physMaxHitDelta: sim.delta.physMaxHitDelta,
+            hasImpact: true,
+            notes: warnings,
+            isExactPoB: true,
+            constraintWarnings: warnings,
+          };
+        }
+      } catch {
+        // Non-fatal: keep heuristic impactDelta fallback if PoB engine fails on a specific build
+      }
     }
 
     return {

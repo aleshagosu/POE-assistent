@@ -1,13 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   Info,
   Loader2,
   ShieldAlert,
   Sparkles,
 } from 'lucide-react';
-import type { AiAuditResult, ParsedBuild } from '../types/pob';
+import type { AiAuditResult, BuildDiagnostic, BuildStats, ParsedBuild } from '../types/pob';
 import { postAiWithKeepalive } from '../utils/api';
 import { formatDps, formatNumber } from '../utils/formatters';
 import { PoBItemCard } from './PoBItemCard';
@@ -15,6 +16,13 @@ import { PoBItemCard } from './PoBItemCard';
 interface OverviewTabProps {
   build: ParsedBuild;
   audit: AiAuditResult | null;
+  pobEngineAvailable?: boolean;
+  onStatsRecalculated?: (
+    stats: BuildStats,
+    isCI: boolean,
+    mainSkillName?: string,
+    diagnostics?: BuildDiagnostic[]
+  ) => void;
   onAuditUpdate: (audit: AiAuditResult) => void;
   onJumpToCraft: (slot: string) => void;
 }
@@ -27,14 +35,66 @@ const GOAL_PRESETS = [
   'Максимальная выживаемость',
 ];
 
-export function OverviewTab({ build, audit, onAuditUpdate, onJumpToCraft }: OverviewTabProps) {
+export function OverviewTab({
+  build,
+  audit,
+  pobEngineAvailable,
+  onStatsRecalculated,
+  onAuditUpdate,
+  onJumpToCraft,
+}: OverviewTabProps) {
   const [budget, setBudget] = useState(BUDGET_PRESETS[1]);
   const [goal, setGoal] = useState(GOAL_PRESETS[0]);
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [recalculating, setRecalculating] = useState(false);
+  const [recalcInfo, setRecalcInfo] = useState<string | null>(null);
+  const [recalcError, setRecalcError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRecalcInfo(null);
+    setRecalcError(null);
+  }, [build.id, build.pobCode]);
 
   const s = build.stats;
   const isCI = Boolean(build.isChaosInoculation || Math.round(s.life) === 1);
+
+  const handleRecalculatePoB = async () => {
+    if (!build.pobCode) return;
+    setRecalculating(true);
+    setRecalcError(null);
+    setRecalcInfo(null);
+    try {
+      const res = await fetch('/api/pob-engine/recalculate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pobCode: build.pobCode }),
+      });
+      const data = await res.json();
+      const result = data?.result;
+      if (!res.ok || !result?.stats) {
+        throw new Error(data?.error || 'Не удалось пересчитать билд в движке PoB.');
+      }
+      const isResultCI = Boolean(
+        result.isChaosInoculation ||
+          Math.round(result.stats.life) === 1 ||
+          (result.stats.chaosRes ?? 0) >= 100
+      );
+      onStatsRecalculated?.(
+        result.stats as BuildStats,
+        isResultCI,
+        typeof result.mainSkillName === 'string' ? result.mainSkillName : undefined,
+        Array.isArray(result.diagnostics) ? (result.diagnostics as BuildDiagnostic[]) : undefined
+      );
+      setRecalcInfo(
+        `Пересчитано движком Path of Building v${result.pobVersion || '2.69'} за ${result.elapsedMs ?? 0} мс`
+      );
+    } catch (err) {
+      setRecalcError(err instanceof Error ? err.message : 'Ошибка пересчёта PoB.');
+    } finally {
+      setRecalculating(false);
+    }
+  };
 
   const handleRunAudit = async () => {
     setLoadingAudit(true);
@@ -67,6 +127,43 @@ export function OverviewTab({ build, audit, onAuditUpdate, onJumpToCraft }: Over
 
   return (
     <div className="space-y-6">
+      {/* Live PoB Engine Recalc Action Strip */}
+      {build.pobCode && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl border border-[#222938] bg-[#10141C]">
+          <div className="flex items-center gap-2 text-xs min-w-0">
+            <Cpu
+              className={`w-4 h-4 shrink-0 ${
+                pobEngineAvailable ? 'text-[#6EE7B7]' : 'text-[#848B9B]'
+              }`}
+            />
+            {recalcError ? (
+              <span className="text-[#F3B1B1] truncate">{recalcError}</span>
+            ) : recalcInfo ? (
+              <span className="text-[#8CE0B0] truncate">{recalcInfo}</span>
+            ) : (
+              <span className="text-[#9AA2B2] truncate">
+                {pobEngineAvailable
+                  ? 'Движок Path of Building активен — можно пересчитать все цифры билда напрямую в LuaJIT.'
+                  : 'Для живого пересчёта статов подключите движок Path of Building в Настройках.'}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={recalculating || !pobEngineAvailable}
+            onClick={() => void handleRecalculatePoB()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2A3A33] bg-[#13201A] hover:border-[#52D69A] disabled:opacity-45 text-xs font-medium text-[#A2E8C4] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {recalculating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Cpu className="w-3.5 h-3.5" />
+            )}
+            <span>{recalculating ? 'Пересчёт PoB...' : 'Пересчитать в движке PoB'}</span>
+          </button>
+        </div>
+      )}
+
       {/* Primary KPI Strip */}
       <section className="grid grid-cols-2 xl:grid-cols-4 border border-[#232936] bg-[#12161E] rounded-xl divide-y xl:divide-y-0 xl:divide-x divide-[#1E2430]">
         <div className="p-4">

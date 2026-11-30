@@ -113,6 +113,11 @@ export function decodePoBCode(rawCode: string): string {
   return xml;
 }
 
+export function encodePoBCode(xmlString: string): string {
+  const deflated = zlib.deflateSync(Buffer.from(xmlString, 'utf8'), { level: 9 });
+  return deflated.toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
 function cleanModAnnotations(line: string): {
   text: string;
   isCrafted: boolean;
@@ -351,7 +356,7 @@ function parseRawItem(id: string, slot: string, rawTextInput: string): ParsedIte
   };
 }
 
-function generateDiagnostics(
+export function generateDiagnostics(
   stats: BuildStats,
   equipment: ParsedItem[],
   flasks: ParsedItem[],
@@ -778,6 +783,7 @@ export function parsePoBXml(xmlString: string, source = 'Импорт PoB'): Par
         const isSupport =
           name.toLowerCase().includes('support') ||
           skillId.toLowerCase().includes('support') ||
+          name.startsWith('Greater ') ||
           name.startsWith('Awakened ') ||
           [
             'Empower',
@@ -926,6 +932,7 @@ export function parsePoBXml(xmlString: string, source = 'Импорт PoB'): Par
     config,
     notes,
     diagnostics,
+    pobCode: encodePoBCode(xmlString),
   };
 }
 
@@ -1103,6 +1110,72 @@ export function buildContextForAI(build: ParsedBuild): string {
     for (const d of build.diagnostics) {
       lines.push(`- [${d.severity.toUpperCase()}] ${d.title} (${d.metric || ''})`);
     }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Compact, high-signal build context specifically tailored for crafting a single slot.
+ * Preserves 100% of crafting-relevant build data (stats, resists, attributes, CI, keystones,
+ * ascendancy, main skill, diagnostics, target slot details) while omitting dozens of passive
+ * notables and utility skill groups that slow down LLM generation.
+ */
+export function buildCraftContextForAI(build: ParsedBuild, targetSlot: string): string {
+  const s = build.stats;
+  const isCI = Boolean(build.isChaosInoculation || Math.round(s.life) === 1);
+  const lines: string[] = [
+    `=== БИЛД POE 1 ДЛЯ КРАФТА (${build.name}) ===`,
+    `Класс: ${build.className} / ${build.ascendancy} (Lv.${build.level}) | Основное умение: ${build.mainSkillName}`,
+    ...(isCI
+      ? [
+          `ВАЖНО: Chaos Inoculation (CI) ВЫУЧЕН — полный иммунитет к хаосу, Life = 1, защита через Energy Shield. НЕ добавляй +Life или Chaos Resistance!`,
+        ]
+      : []),
+    `DPS: ${Math.round(s.combinedDps).toLocaleString('en-US')} (Hit ${Math.round(s.totalDps).toLocaleString('en-US')}, DoT ${Math.round(s.dotDps).toLocaleString('en-US')}) | Crit ${s.critChance.toFixed(1)}%/${Math.round(s.critMultiplier)}% | Hit ${s.hitChance.toFixed(1)}%`,
+    `Защита: Life ${Math.round(s.life)} | ES ${Math.round(s.energyShield)} | EHP ${Math.round(s.totalEhp).toLocaleString('en-US')} | PhysMax ${Math.round(s.physMaxHit)} | Armour ${Math.round(s.armour)} | Evasion ${Math.round(s.evasion)} | Block ${Math.round(s.blockChance)}%/${Math.round(s.spellBlockChance)}% | Suppress ${Math.round(s.spellSuppression)}%`,
+    `Резисты: Fire ${s.fireRes}% (+${s.fireResOvercap}) | Cold ${s.coldRes}% (+${s.coldResOvercap}) | Light ${s.lightningRes}% (+${s.lightningResOvercap}) | Chaos ${isCI ? 'CI 100%' : `${s.chaosRes}%`}`,
+    `Атрибуты: Str ${Math.round(s.str)} | Dex ${Math.round(s.dex)} | Int ${Math.round(s.int)} | Своб. мана: ${Math.round(s.manaUnreserved)}`,
+  ];
+
+  if (build.decodedTree) {
+    if (build.decodedTree.keystones.length > 0) {
+      lines.push(
+        `Keystones: ${build.decodedTree.keystones.map((k) => k.name).join(', ')}`
+      );
+    }
+    if (build.decodedTree.ascendancyNodes.length > 0) {
+      lines.push(
+        `Восхождение: ${build.decodedTree.ascendancyNodes
+          .filter((n) => n.stats.length > 0)
+          .map((n) => n.name)
+          .join(', ')}`
+      );
+    }
+  } else if (build.keystones && build.keystones.length > 0) {
+    lines.push(`Keystones: ${build.keystones.join(', ')}`);
+  }
+
+  const mainGroup = build.skills.find((g) => g.isMain) || build.skills[0];
+  if (mainGroup) {
+    const gems = mainGroup.gems
+      .filter((g) => g.enabled)
+      .map((g) => `${g.name} (${g.level}/${g.quality})`)
+      .join(' + ');
+    lines.push(`Главная связка [${mainGroup.slot}]: ${gems}`);
+  }
+
+  const otherGear = build.equipment
+    .filter((i) => i.slot !== targetSlot)
+    .map((i) => `${i.slot}: ${i.name}${i.rarity === 'UNIQUE' ? ' (Unique)' : ` (${i.baseType})`}`);
+  if (otherGear.length > 0) {
+    lines.push(`Прочие слоты: ${otherGear.join(' | ')}`);
+  }
+
+  if (build.diagnostics.length > 0) {
+    lines.push(
+      `Проблемы билда: ${build.diagnostics.map((d) => `${d.title} (${d.metric || ''})`).join('; ')}`
+    );
   }
 
   return lines.join('\n');

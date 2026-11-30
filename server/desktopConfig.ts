@@ -9,6 +9,7 @@ interface PersistedSettings {
   ollamaUrl: string;
   ollamaModel: string;
   pobBuildsDir: string;
+  pobEngineDir: string;
   autoWatchBuilds: boolean;
 }
 
@@ -73,6 +74,7 @@ let currentSettings: PersistedSettings = {
   ollamaUrl: 'http://localhost:11434',
   ollamaModel: 'qwen2.5:14b',
   pobBuildsDir: detectDefaultPoBBuildsDir(),
+  pobEngineDir: '',
   autoWatchBuilds: true,
 };
 
@@ -121,6 +123,11 @@ export function loadDesktopSettingsFromDisk(): void {
       }
       if (typeof raw.pobBuildsDir === 'string' && raw.pobBuildsDir.trim()) {
         currentSettings.pobBuildsDir = path.resolve(raw.pobBuildsDir.trim());
+      }
+      if (typeof raw.pobEngineDir === 'string') {
+        currentSettings.pobEngineDir = raw.pobEngineDir.trim()
+          ? path.resolve(raw.pobEngineDir.trim())
+          : '';
       }
       if (typeof raw.autoWatchBuilds === 'boolean') {
         currentSettings.autoWatchBuilds = raw.autoWatchBuilds;
@@ -183,6 +190,7 @@ export function getPublicSettings(): AppSettingsPublic {
     ollamaUrl: currentSettings.ollamaUrl,
     ollamaModel: currentSettings.ollamaModel,
     pobBuildsDir: currentSettings.pobBuildsDir,
+    pobEngineDir: currentSettings.pobEngineDir || '',
     autoWatchBuilds: currentSettings.autoWatchBuilds,
     isElectron: isElectronRuntime(),
     hasServerGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -201,6 +209,7 @@ export interface UpdateSettingsInput {
   ollamaUrl?: string;
   ollamaModel?: string;
   pobBuildsDir?: string;
+  pobEngineDir?: string;
   autoWatchBuilds?: boolean;
   desktopGeminiApiKey?: string;
   clearDesktopGeminiKey?: boolean;
@@ -227,6 +236,12 @@ export function updateRuntimeSettings(input: UpdateSettingsInput): AppSettingsPu
 
   if (typeof input.pobBuildsDir === 'string' && input.pobBuildsDir.trim()) {
     currentSettings.pobBuildsDir = path.resolve(input.pobBuildsDir.trim());
+  }
+
+  if (typeof input.pobEngineDir === 'string') {
+    currentSettings.pobEngineDir = input.pobEngineDir.trim()
+      ? path.resolve(input.pobEngineDir.trim())
+      : '';
   }
 
   if (typeof input.autoWatchBuilds === 'boolean') {

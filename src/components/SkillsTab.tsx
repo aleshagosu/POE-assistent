@@ -22,7 +22,7 @@ export function SkillsTab({ build, onAskGemAdvice }: SkillsTabProps) {
           type="button"
           onClick={() =>
             onAskGemAdvice(
-              'Проверь все мои связки камней из PoB: оптимальны ли саппорты в основном умении, какие камни стоит прокачать до 21/20 или заменить на Awakened в первую очередь?'
+              'Проверь все мои связки камней из PoB под текущий патч 3.30: оптимальны ли саппорты в основном умении, какие камни стоит прокачать до 21/20 и какие актуальные Transfigured / Exceptional (Greater) саппорты или Empower/Enlighten дадут наибольший прирост?'
             )
           }
           className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-[#2C3444] bg-[#161B25] hover:border-[#C89B54] text-xs font-medium text-[#E6E2D8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"

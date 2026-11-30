@@ -1829,3 +1829,96 @@ export function getRePoECraftingContextForSlot(
 
   return lines.join('\n');
 }
+
+/**
+ * Builds a concise RePoE-grounded gem & patch context for the active build's main skill.
+ * Helps AI audit & chat recommend ONLY real, currently obtainable PoE 1 (3.30+) gems
+ * (Transfigured, Greater, Exceptional supports) and avoid removed legacy Awakened supports.
+ */
+export function getRePoEGemContextForBuild(build: ParsedBuild): string {
+  const repoe = loadRePoEFromDisk();
+  if (!repoe) return '';
+
+  const allGems = Object.values(repoe.gemsByLowerName);
+  if (allGems.length === 0) return '';
+
+  const mainRaw = (build.mainSkillName || '').trim();
+  const mainBase = mainRaw.replace(/\s+of\s+.*$/i, '').trim().toLowerCase();
+  const mainEntry =
+    repoe.gemsByLowerName[mainRaw.toLowerCase()] ||
+    (mainBase ? repoe.gemsByLowerName[mainBase] : undefined);
+
+  const mainTags = new Set<string>((mainEntry?.tags || []).map((t) => t.toLowerCase()));
+  // Infer fallback tags from main skill name & existing linked gems if main skill wasn't found directly
+  const mainGroup = build.skills.find((s) => s.isMain) || build.skills[0];
+  if (mainGroup) {
+    for (const gem of mainGroup.gems) {
+      const entry = repoe.gemsByLowerName[gem.name.toLowerCase()];
+      if (entry) {
+        for (const t of entry.tags) mainTags.add(t.toLowerCase());
+      }
+    }
+  }
+
+  // Remove overly generic tags so matching stays relevant
+  for (const generic of ['support', 'active_skill', 'strength', 'dexterity', 'intelligence', 'grants_active_skill']) {
+    mainTags.delete(generic);
+  }
+
+  // 1. Transfigured variants of the main skill present in RePoE 3.30
+  const transfiguredVariants = mainBase
+    ? allGems
+        .filter(
+          (g) =>
+            !g.isSupport &&
+            g.displayName.toLowerCase().startsWith(`${mainBase} of `)
+        )
+        .map((g) => g.displayName)
+        .slice(0, 6)
+    : [];
+
+  // 2. Current non-Awakened Greater supports in RePoE 3.30
+  const greaterSupports = allGems
+    .filter((g) => g.isSupport && /^Greater /i.test(g.displayName))
+    .map((g) => g.displayName);
+
+  // 3. Matching non-Awakened Exceptional / build-relevant supports from RePoE 3.30
+  const matchingSupports = allGems
+    .filter((g) => {
+      if (!g.isSupport) return false;
+      if (/^Awakened /i.test(g.displayName)) return false; // Removed from drop pool in 3.28+
+      if (mainTags.size === 0) return false;
+      return g.tags.some((t) => mainTags.has(t.toLowerCase()));
+    })
+    .map((g) => {
+      const overlap = g.tags.filter((t) => mainTags.has(t.toLowerCase())).length;
+      const isSpecial = /^Greater /i.test(g.displayName) || g.lvl20ReqLevel === undefined ? 1 : 0;
+      return { name: g.displayName, score: overlap * 2 + isSpecial * 3 };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 24)
+    .map((x) => x.name);
+
+  const lines: string[] = [
+    `=== АКТУАЛЬНАЯ БАЗА КАМНЕЙ RePoE ${repoe.exportedVersion} (ПРОВЕРЕНО ПОД ТЕКУЩИЙ ПАТЧ) ===`,
+    `Текущая версия игры по RePoE: ${repoe.exportedVersion}. Обычные Awakened Support Gems удалены из дропа с 3.28 (legacy в Standard) — НЕ рекомендуй их!`,
+  ];
+
+  if (mainEntry) {
+    lines.push(
+      `Основное умение в RePoE: ${mainEntry.displayName} (теги: ${mainEntry.tags.slice(0, 10).join(', ')})`
+    );
+  }
+  if (transfiguredVariants.length > 0) {
+    lines.push(`Transfigured-варианты основного умения в ${repoe.exportedVersion}: ${transfiguredVariants.join(', ')}`);
+  }
+  if (greaterSupports.length > 0) {
+    lines.push(`Доступные Greater-саппорты (3.28–3.30): ${greaterSupports.join(', ')}`);
+  }
+  if (matchingSupports.length > 0) {
+    lines.push(`Релевантные актуальные саппорты из RePoE ${repoe.exportedVersion} под теги билда: ${matchingSupports.join(', ')}`);
+  }
+
+  return lines.join('\n');
+}
+

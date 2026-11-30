@@ -13,6 +13,7 @@ import type {
   ParsedItem,
   PassiveTreeLayout,
   PassiveTreeLayoutNode,
+  PoBNodeSimulationResult,
 } from '../types/pob';
 import {
   buildImpactContext,
@@ -21,6 +22,8 @@ import {
   formatSignedCompact,
   formatSignedPct,
 } from '../utils/impactEstimator';
+
+const pobNodeSimCache = new Map<string, PoBNodeSimulationResult>();
 
 interface PassiveTreeCanvasProps {
   build: ParsedBuild;
@@ -71,6 +74,8 @@ export function PassiveTreeCanvas({ build }: PassiveTreeCanvasProps) {
     canvasWidth: number;
   } | null>(null);
   const hoveredNodeIdRef = useRef<string | null>(null);
+  const [exactNodeSim, setExactNodeSim] = useState<PoBNodeSimulationResult | null>(null);
+  const [exactNodeLoading, setExactNodeLoading] = useState(false);
 
   // Camera state stored in ref for 60fps zero-react-rerender pan/zoom
   const camRef = useRef({ x: 0, y: 0, scale: 0.045 });
@@ -643,6 +648,58 @@ export function PassiveTreeCanvas({ build }: PassiveTreeCanvasProps) {
     return null;
   }, [hoveredNode, hoveredJewel, hoveredMastery, impactCtx]);
 
+  // Fetch exact Path of Building calculation on hovered node (debounced + cached per build state & node)
+  const hoveredNodeId = hoveredNode?.node.id || null;
+  const pobFingerprint = build.pobCode
+    ? `${build.pobCode.length}:${build.pobCode.slice(-24)}`
+    : '';
+  useEffect(() => {
+    if (!hoveredNodeId || !build.pobCode) {
+      setExactNodeSim(null);
+      setExactNodeLoading(false);
+      return;
+    }
+    const cacheKey = `${build.id}:${pobFingerprint}:${hoveredNodeId}`;
+    const cached = pobNodeSimCache.get(cacheKey);
+    if (cached) {
+      setExactNodeSim(cached);
+      setExactNodeLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setExactNodeSim(null);
+    setExactNodeLoading(true);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch('/api/pob-engine/simulate-node', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pobCode: build.pobCode, nodeId: hoveredNodeId }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { simulation?: PoBNodeSimulationResult };
+        if (!cancelled && data.simulation?.ok) {
+          if (pobNodeSimCache.size > 400) {
+            pobNodeSimCache.clear();
+          }
+          pobNodeSimCache.set(cacheKey, data.simulation);
+          setExactNodeSim(data.simulation);
+        }
+      } catch {
+        // Silent fallback to heuristic impact
+      } finally {
+        if (!cancelled) setExactNodeLoading(false);
+      }
+    }, 110);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [hoveredNodeId, build.id, build.pobCode, pobFingerprint]);
+
   return (
     <section className="border border-[#232936] bg-[#12161E] rounded-xl overflow-hidden">
       {/* Canvas Toolbar */}
@@ -833,83 +890,172 @@ export function PassiveTreeCanvas({ build }: PassiveTreeCanvasProps) {
               </div>
             )}
 
-            {hoveredImpact && (
+            {(exactNodeSim || hoveredImpact) && (
               <div className="pt-2 border-t border-[#252C3B] space-y-1.5">
-                <div className="text-[10px] font-medium text-[#9EA6B6]">
-                  {hoveredAllocated || hoveredMastery || hoveredJewel
-                    ? 'Расчётный вклад в текущий билд (≈):'
-                    : 'Если взять этот нод сейчас (≈):'}
+                <div className="flex items-center justify-between gap-2 text-[10px] font-medium">
+                  <span className="text-[#9EA6B6]">
+                    {exactNodeSim
+                      ? exactNodeSim.wasAllocated
+                        ? 'Если убрать этот нод (PoB):'
+                        : 'Если взять этот нод (PoB):'
+                      : hoveredAllocated || hoveredMastery || hoveredJewel
+                        ? 'Расчётный вклад в билд (≈):'
+                        : 'Если взять этот нод сейчас (≈):'}
+                  </span>
+                  {exactNodeSim ? (
+                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#10241B] border border-[#24543E] text-[#6EE7B7]">
+                      Точно PoB
+                    </span>
+                  ) : exactNodeLoading && build.pobCode ? (
+                    <span className="text-[9px] font-mono text-[#8A92A3] inline-flex items-center gap-1">
+                      <Loader2 className="w-2.5 h-2.5 animate-spin text-[#C89B54]" />
+                      PoB...
+                    </span>
+                  ) : null}
                 </div>
 
-                {hoveredImpact.hasImpact ? (
-                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] tabular-nums">
-                    <div className="rounded border border-[#1E2533] bg-[#0B0E14] px-2 py-1">
-                      <div className="text-[9px] font-sans text-[#7D8596]">DPS</div>
-                      <div
-                        className={
-                          Math.abs(hoveredImpact.dpsPercent) < 0.05
-                            ? 'text-[#7D8596]'
-                            : hoveredImpact.dpsDelta >= 0
-                              ? 'text-[#6EE7B7]'
-                              : 'text-[#F87171]'
-                        }
-                      >
-                        {Math.abs(hoveredImpact.dpsPercent) >= 0.05
-                          ? `${formatSignedCompact(hoveredImpact.dpsDelta)} (${formatSignedPct(hoveredImpact.dpsPercent)})`
-                          : '0%'}
+                {exactNodeSim ? (
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] tabular-nums">
+                      <div className="rounded border border-[#1E2533] bg-[#0B0E14] px-2 py-1">
+                        <div className="text-[9px] font-sans text-[#7D8596]">DPS (1 нод)</div>
+                        <div
+                          className={
+                            Math.abs(exactNodeSim.delta.dpsPercent) < 0.05
+                              ? 'text-[#7D8596]'
+                              : exactNodeSim.delta.dpsDelta >= 0
+                                ? 'text-[#6EE7B7]'
+                                : 'text-[#F87171]'
+                          }
+                        >
+                          {Math.abs(exactNodeSim.delta.dpsPercent) >= 0.05
+                            ? `${formatSignedCompact(exactNodeSim.delta.dpsDelta)} (${formatSignedPct(exactNodeSim.delta.dpsPercent)})`
+                            : '0%'}
+                        </div>
+                      </div>
+                      <div className="rounded border border-[#1E2533] bg-[#0B0E14] px-2 py-1">
+                        <div className="text-[9px] font-sans text-[#7D8596]">EHP (1 нод)</div>
+                        <div
+                          className={
+                            Math.abs(exactNodeSim.delta.ehpPercent) < 0.05
+                              ? 'text-[#7D8596]'
+                              : exactNodeSim.delta.ehpDelta >= 0
+                                ? 'text-[#7DD3FC]'
+                                : 'text-[#F87171]'
+                          }
+                        >
+                          {Math.abs(exactNodeSim.delta.ehpPercent) >= 0.05
+                            ? `${formatSignedCompact(exactNodeSim.delta.ehpDelta)} (${formatSignedPct(exactNodeSim.delta.ehpPercent)})`
+                            : '0%'}
+                        </div>
                       </div>
                     </div>
-                    <div className="rounded border border-[#1E2533] bg-[#0B0E14] px-2 py-1">
-                      <div className="text-[9px] font-sans text-[#7D8596]">Effective Hit Pool</div>
-                      <div
-                        className={
-                          Math.abs(hoveredImpact.ehpPercent) < 0.05
-                            ? 'text-[#7D8596]'
-                            : hoveredImpact.ehpDelta >= 0
-                              ? 'text-[#7DD3FC]'
-                              : 'text-[#F87171]'
-                        }
-                      >
-                        {Math.abs(hoveredImpact.ehpPercent) >= 0.05
-                          ? `${formatSignedCompact(hoveredImpact.ehpDelta)} (${formatSignedPct(hoveredImpact.ehpPercent)})`
-                          : '0%'}
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-[#8D95A6]">
-                    Утилитарный / ситуативный нод (прямой DPS ≈ 0%, EHP ≈ 0%)
-                  </div>
-                )}
 
-                {(hoveredImpact.lifeDelta !== 0 && !impactCtx.isCI) ||
-                hoveredImpact.esDelta !== 0 ? (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] tabular-nums">
-                    {hoveredImpact.lifeDelta !== 0 && !impactCtx.isCI && (
-                      <span className="text-[#FCA5A5]">
-                        {formatSignedCompact(hoveredImpact.lifeDelta)} Life
-                      </span>
+                    {(exactNodeSim.delta.lifeDelta !== 0 ||
+                      exactNodeSim.delta.esDelta !== 0 ||
+                      exactNodeSim.delta.physMaxHitDelta !== 0) && (
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] tabular-nums">
+                        {exactNodeSim.delta.lifeDelta !== 0 && !impactCtx.isCI && (
+                          <span className="text-[#FCA5A5]">
+                            {formatSignedCompact(exactNodeSim.delta.lifeDelta)} Life
+                          </span>
+                        )}
+                        {exactNodeSim.delta.esDelta !== 0 && (
+                          <span className="text-[#93C5FD]">
+                            {formatSignedCompact(exactNodeSim.delta.esDelta)} ES
+                          </span>
+                        )}
+                        {exactNodeSim.delta.physMaxHitDelta !== 0 && (
+                          <span className="text-[#A7F3D0]">
+                            {formatSignedCompact(exactNodeSim.delta.physMaxHitDelta)} Phys Max
+                          </span>
+                        )}
+                      </div>
                     )}
-                    {hoveredImpact.esDelta !== 0 && (
-                      <span className="text-[#93C5FD]">
-                        {formatSignedCompact(hoveredImpact.esDelta)} ES
-                      </span>
+
+                    {exactNodeSim.pathDelta && exactNodeSim.pathLength > 1 && (
+                      <div className="text-[10px] font-mono text-[#B7C0D1] bg-[#121722] border border-[#222B3B] rounded px-2 py-1">
+                        Весь путь ({exactNodeSim.pathLength} очк.): DPS{' '}
+                        {formatSignedPct(exactNodeSim.pathDelta.dpsPercent)} · EHP{' '}
+                        {formatSignedPct(exactNodeSim.pathDelta.ehpPercent)}
+                      </div>
                     )}
                   </div>
+                ) : hoveredImpact ? (
+                  <>
+                    {hoveredImpact.hasImpact ? (
+                      <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] tabular-nums">
+                        <div className="rounded border border-[#1E2533] bg-[#0B0E14] px-2 py-1">
+                          <div className="text-[9px] font-sans text-[#7D8596]">DPS</div>
+                          <div
+                            className={
+                              Math.abs(hoveredImpact.dpsPercent) < 0.05
+                                ? 'text-[#7D8596]'
+                                : hoveredImpact.dpsDelta >= 0
+                                  ? 'text-[#6EE7B7]'
+                                  : 'text-[#F87171]'
+                            }
+                          >
+                            {Math.abs(hoveredImpact.dpsPercent) >= 0.05
+                              ? `${formatSignedCompact(hoveredImpact.dpsDelta)} (${formatSignedPct(hoveredImpact.dpsPercent)})`
+                              : '0%'}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[#1E2533] bg-[#0B0E14] px-2 py-1">
+                          <div className="text-[9px] font-sans text-[#7D8596]">
+                            Effective Hit Pool
+                          </div>
+                          <div
+                            className={
+                              Math.abs(hoveredImpact.ehpPercent) < 0.05
+                                ? 'text-[#7D8596]'
+                                : hoveredImpact.ehpDelta >= 0
+                                  ? 'text-[#7DD3FC]'
+                                  : 'text-[#F87171]'
+                            }
+                          >
+                            {Math.abs(hoveredImpact.ehpPercent) >= 0.05
+                              ? `${formatSignedCompact(hoveredImpact.ehpDelta)} (${formatSignedPct(hoveredImpact.ehpPercent)})`
+                              : '0%'}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-[#8D95A6]">
+                        Утилитарный / ситуативный нод (прямой DPS ≈ 0%, EHP ≈ 0%)
+                      </div>
+                    )}
+
+                    {(hoveredImpact.lifeDelta !== 0 && !impactCtx.isCI) ||
+                    hoveredImpact.esDelta !== 0 ? (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] tabular-nums">
+                        {hoveredImpact.lifeDelta !== 0 && !impactCtx.isCI && (
+                          <span className="text-[#FCA5A5]">
+                            {formatSignedCompact(hoveredImpact.lifeDelta)} Life
+                          </span>
+                        )}
+                        {hoveredImpact.esDelta !== 0 && (
+                          <span className="text-[#93C5FD]">
+                            {formatSignedCompact(hoveredImpact.esDelta)} ES
+                          </span>
+                        )}
+                      </div>
+                    ) : null}
+
+                    {hoveredImpact.notes.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {hoveredImpact.notes.map((note, idx) => (
+                          <span
+                            key={idx}
+                            className="text-[10px] text-[#C8B99B] bg-[#181B24] border border-[#272D3C] rounded px-1.5 py-0.5"
+                          >
+                            {note}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 ) : null}
-
-                {hoveredImpact.notes.length > 0 && (
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {hoveredImpact.notes.map((note, idx) => (
-                      <span
-                        key={idx}
-                        className="text-[10px] text-[#C8B99B] bg-[#181B24] border border-[#272D3C] rounded px-1.5 py-0.5"
-                      >
-                        {note}
-                      </span>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
           </div>

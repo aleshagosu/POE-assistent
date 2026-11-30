@@ -8,9 +8,12 @@ import type {
 } from '../src/types/pob.ts';
 import { validateOllamaUrl } from './desktopConfig.ts';
 import { getLivePricesContextForCrafting } from './economyService.ts';
-import { getRePoECraftingContextForSlot } from './gameDataService.ts';
+import {
+  getRePoECraftingContextForSlot,
+  getRePoEGemContextForBuild,
+} from './gameDataService.ts';
 import { POE_COACH_RULES } from './geminiService.ts';
-import { buildContextForAI } from './pobParser.ts';
+import { buildContextForAI, buildCraftContextForAI } from './pobParser.ts';
 import {
   formatPastedReferenceForPrompt,
   parsePastedReferenceItem,
@@ -125,12 +128,14 @@ export async function analyzeBuildWithOllama(
   model: string
 ): Promise<AiAuditResult> {
   const buildContext = buildContextForAI(build);
+  const gemContext = getRePoEGemContextForBuild(build);
   const prompt = `${buildContext}
-
+${gemContext ? `\n${gemContext}\n` : ''}
 === ЗАДАЧА ПОЛЬЗОВАТЕЛЯ ===
 Бюджет: ${budget}
 Целевой контент: ${goal}
 
+НЕ советуй удалённые механики (обычные Awakened Support Gems удалены с 3.28, Scarabs удалены в 3.30 и заменены на Threads).
 Верни СТРОГО валидный JSON-объект следующей структуры (все тексты на русском, кроме pobCustomItem на английском в формате PoB):
 {
   "summary": "2-3 предложения о состоянии билда",
@@ -192,7 +197,7 @@ export async function craftPoBItemWithOllama(
   ollamaUrl: string,
   model: string
 ): Promise<CraftItemResult> {
-  const buildContext = buildContextForAI(build);
+  const buildContext = buildCraftContextForAI(build, slot);
   const currentItem =
     build.equipment.find((i) => i.slot === slot) ||
     build.flasks.find((i) => i.slot === slot) ||
@@ -299,12 +304,13 @@ export async function streamBuildChatWithOllama(
     lastUserMsg
   );
   const repoeCraftHint = isCraftQuery ? getRePoECraftingContextForSlot('Body Armour', build) : '';
+  const gemContext = getRePoEGemContextForBuild(build);
   const livePricesHint = getLivePricesContextForCrafting();
 
   const systemInstruction = `${POE_COACH_RULES}
 
-Ниже полные данные активного билда игрока из Path of Building:
-${buildContext}${repoeCraftHint ? `\n\n${repoeCraftHint}` : ''}${livePricesHint ? `\n\n${livePricesHint}` : ''}`;
+Ниже полные данные активного билда игрока из Path of Building и актуальной базы RePoE 3.30:
+${buildContext}${gemContext ? `\n\n${gemContext}` : ''}${repoeCraftHint ? `\n\n${repoeCraftHint}` : ''}${livePricesHint ? `\n\n${livePricesHint}` : ''}`;
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');

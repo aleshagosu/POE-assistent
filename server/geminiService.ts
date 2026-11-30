@@ -12,9 +12,15 @@ import {
   getRuntimeSettings,
   isElectronRuntime,
 } from './desktopConfig.ts';
-import { getLivePricesContextForCrafting } from './economyService.ts';
-import { getRePoECraftingContextForSlot } from './gameDataService.ts';
-import { buildContextForAI } from './pobParser.ts';
+import {
+  getActiveEconomyLeague,
+  getLivePricesContextForCrafting,
+} from './economyService.ts';
+import {
+  getRePoECraftingContextForSlot,
+  getRePoEGemContextForBuild,
+} from './gameDataService.ts';
+import { buildContextForAI, buildCraftContextForAI } from './pobParser.ts';
 import {
   formatPastedReferenceForPrompt,
   parsePastedReferenceItem,
@@ -92,7 +98,13 @@ export function extractGoogleErrorDetail(err: unknown): string {
 
 function isTransientDemandError(err: unknown): boolean {
   const text = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
   return (
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    text.includes('aborted') ||
+    text.includes('timed out') ||
+    text.includes('timeout') ||
     text.includes('503') ||
     text.includes('UNAVAILABLE') ||
     text.includes('high demand') ||
@@ -121,40 +133,46 @@ function isModelAccessError(err: unknown): boolean {
   );
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+// Temporary cooldown when a primary model hangs or returns 503/504/429 so subsequent clicks
+// immediately use the healthy fallback model instead of waiting on a degraded endpoint every time.
+const MODEL_COOLDOWN_MS = 3 * 60 * 1000;
+const modelCooldownUntil = new Map<string, number>();
 
 async function runWithRetryAndFallback<T>(
-  operation: (modelName: string) => Promise<T>
+  operation: (modelName: string, abortSignal: AbortSignal) => Promise<T>,
+  options?: { primaryTimeoutMs?: number; fallbackTimeoutMs?: number }
 ): Promise<T> {
   const configured = getRuntimeSettings().geminiModel || DEFAULT_PRIMARY_MODEL;
-  const candidateModels = Array.from(
+  const allCandidates = Array.from(
     new Set([configured, DEFAULT_PRIMARY_MODEL, FALLBACK_MODEL].filter(Boolean))
   );
+
+  const now = Date.now();
+  // Move any currently cooled-down models to the end (still tried as last resort if all others fail)
+  const healthy = allCandidates.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const cooledDown = allCandidates.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+  const candidateModels = [...healthy, ...cooledDown];
+
+  const primaryTimeoutMs = options?.primaryTimeoutMs ?? 15000;
+  const fallbackTimeoutMs = options?.fallbackTimeoutMs ?? 45000;
 
   let lastError: unknown;
   for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
     const model = candidateModels[mIdx];
-    const maxAttempts = mIdx === 0 ? 2 : 1;
+    const hasNextFallback = mIdx < candidateModels.length - 1;
+    const timeoutMs = hasNextFallback ? primaryTimeoutMs : fallbackTimeoutMs;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (attempt > 0) {
-        await sleep(900 * attempt);
+    try {
+      const result = await operation(model, AbortSignal.timeout(timeoutMs));
+      modelCooldownUntil.delete(model);
+      return result;
+    } catch (err) {
+      lastError = err;
+      if ((isTransientDemandError(err) || isModelAccessError(err)) && hasNextFallback) {
+        modelCooldownUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
+        continue;
       }
-      try {
-        return await operation(model);
-      } catch (err) {
-        lastError = err;
-        if (isTransientDemandError(err)) {
-          continue;
-        }
-        if (isModelAccessError(err) && mIdx < candidateModels.length - 1) {
-          // Try next fallback model immediately
-          break;
-        }
-        throw err;
-      }
+      throw err;
     }
   }
   throw lastError;
@@ -282,6 +300,10 @@ export async function testGeminiConnection(
       const res = await ai.models.generateContent({
         model: modelId,
         contents: 'Ответь одним словом: OK',
+        config: {
+          ...getThinkingConfigForModel(modelId, ThinkingLevel.LOW),
+          abortSignal: AbortSignal.timeout(10000),
+        },
       });
       if (res.text !== undefined) {
         const latencyMs = Date.now() - startedAt;
@@ -324,7 +346,23 @@ export async function testGeminiConnection(
 export const POE_COACH_RULES = `Ты — опытный эксперт по Path of Exile 1, крафту (уровня Craft of Exile) и программе Path of Building (Community Fork).
 СТРОГОЕ ПРАВИЛО ЯЗЫКА: ВСЕ твои ответы, объяснения, заголовки, описания шагов, рекомендации по базе, шансы, оценка стоимости, советы и тексты во всех полях JSON ДОЛЖНЫ БЫТЬ НАПИСАНЫ НА РУССКОМ ЯЗЫКЕ. Никогда не пиши целые предложения на английском (кроме поля pobCustomItem).
 На английском оставляй ТОЛЬКО привычные для игроков PoE 1 игровые термины и названия баз/уников/камней/модов/валюты внутри русских фраз (например: Amethyst Ring, Spell Suppression, Chaos Inoculation, Chaos Resistance, Deafening Essence of Woe, Dense Fossil, Harvest Reforge Chaos, Suffixes Cannot Be Changed, Wild Bristle Matron, Veiled Orb, Eldritch Chaos/Annul/Exalt, Divine Orbs, Create Custom).
-Опирайся СТРОГО на реальные цифры, предметы, камни, дерево и конфиг из загруженного билда PoB, а также на приложенную базу RePoE — никогда не выдумывай вещи, которых нет в билде.
+
+=== КРИТИЧЕСКИ ВАЖНО: АКТУАЛЬНЫЙ ПАТЧ POE 1 (3.28 → 3.29 → 3.30 COVENS OF UMBRA) И ЗАПРЕТ НА УСТАРЕВШИЕ СОВЕТЫ ===
+Сейчас актуальна версия Path of Exile 1 — **3.30 (Covens of Umbra)**. Твои знания из старых патчей (3.20–3.27) частично устарели, поэтому СТРОГО соблюдай актуальные факты 3.28–3.30:
+1. **Обычные Awakened Support Gems УДАЛЕНЫ из дропа начиная с патча 3.28** (остались только как legacy в Standard; крафт обмена саппорта на Awakened в Лабиринте также УДАЛЁН). **НИКОГДА** не рекомендуй переходить на удалённые обычные Awakened-саппорты (Awakened Brutality, Awakened Minion Damage, Awakened Multistrike, Awakened Melee Physical Damage, Awakened Elemental Damage with Attacks, Awakened Burning Damage, Awakened Cold/Fire/Lightning Penetration и т.п.)!
+   - Из старых редких камней-усилителей актуальны только **Empower / Enlighten / Enhance**.
+   - Вместо Awakened-саппортов в 3.28–3.30 введены **Exceptional Support Gems** (включая **Greater**-версии, например *Greater Multistrike Support*, *Greater Spell Cascade Support*, *Greater Spell Echo Support*, *Greater Ancestral Call Support*, *Greater Multiple Projectiles Support* и др., выпадающие с эндгейм-боссов Атласа при Originator Voidstone; Greater-версия не стакается с обычной версией того же саппорта), а также **Transfigured Gems** (преображённые активные умения) и камни 21/20.
+2. **Scarabs (Скарабеи) ПОЛНОСТЬЮ УДАЛЕНЫ в 3.30 (Covens of Umbra)** и заменены новой системой **Threads (Нити)** (до 8 Нитей на карту; случайные спавны лиг-механик в картах убраны — всё настраивается через Threads и переработанное дерево Атласа). **НИКОГДА** не советуй фарм через скарабеев!
+3. **Другие удаления и изменения 3.29–3.30**:
+   - Удалены **Orb of Binding**, **Sacrifice / Mortal фрагменты** и **Vials** (Atziri перенесена в Temple of Atzoatl).
+   - **Item Quantity** на картах убран: частота карт и Нитей скейлится через **Atlas Drops**, а качество дропа с монстров — через **Item Rarity** (новые тиры дропа Tier 2–5).
+   - **Талисманы (с 3.29)**: падают неосквернёнными со встроенным зачарованием, но их **НЕЛЬЗЯ намазать (Anoint)** маслами и нельзя снять зачарование на станке.
+   - Фракчурные дропы из лиг-механик в 3.30 сильно урезаны/убраны — учитывай это при оценке цены Fractured-баз.
+   - Лига 3.30: **Covens of Umbra** (механики Covenites / Fates / The Wickerman & Viscera); **Mirage** перешла в кор-игру.
+4. **ПРАВИЛО ПРОВЕРЕННОЙ ИНФОРМАЦИИ (АНТИ-ГАЛЛЮЦИНАЦИЯ)**:
+   - Опирайся СТРОГО на реальные цифры, предметы, камни, дерево и конфиг из загруженного билда PoB, а также на приложенную базу RePoE 3.30 и живые цены poe.ninja — никогда не выдумывай моды, камни или механики, которых нет в билде или в текущем патче.
+   - Если ты не уверен на 100%, существует ли конкретный камень/уник/крафт в патче 3.30 (и его нет в приложенном списке RePoE 3.30 или в результатах поиска) — НЕ выдавай догадку за факт; рекомендуй только проверенные механики или честно отметь, что нужно сверить по актуальному патчу 3.30.
+
 Если у билда выучен Chaos Inoculation (Life = 1 или CI), НИКОГДА не советуй Chaos Resistance или +Life — фокусируйся на Energy Shield, ES recharge/leech/regen, стихийных резистах и физ. защите.
 Когда тебя спрашивают КАК СКРАФТИТЬ предмет (в чате или в разделе Крафт):
 - Распиши ПОДРОБНО каждый этап крафта (выбор базы и точный ilvl, Fractured-мод если нужен, фаза 1 ролла, безопасная чистка забитых аффиксов, метамоды/Harvest/Veiled/Eldritch, докрафт на станке и финализация).
@@ -353,24 +391,29 @@ export async function analyzeBuildWithAI(
 ): Promise<AiAuditResult> {
   const ai = getGenAIClient();
   const buildContext = buildContextForAI(build);
+  const gemContext = getRePoEGemContextForBuild(build);
+  const activeLeague = getActiveEconomyLeague();
 
   const prompt = `${buildContext}
-
+${gemContext ? `\n${gemContext}\n` : ''}
 === ЗАДАЧА ПОЛЬЗОВАТЕЛЯ ===
+Актуальная лига: ${activeLeague} (PoE 1 патч 3.30 Covens of Umbra)
 Бюджет на ближайшие улучшения: ${budget}
 Целевой контент: ${goal}
 
-Проведи глубокий, практичный аудит этого билда Path of Exile 1.
+Проведи глубокий, практичный аудит этого билда Path of Exile 1 строго под актуальный патч 3.30 (${activeLeague}).
 ЯЗЫК ОТВЕТА (СТРОГО): все текстовые поля JSON (summary, playstyleVerdict, offenseAnalysis, defenseAnalysis, upgrades, gemAndConfigTips) пиши СТРОГО НА РУССКОМ ЯЗЫКЕ (используя английские названия только для терминов/предметов PoE 1 и поля pobCustomItem).
+НЕ рекомендуй удалённые механики (обычные Awakened Support Gems, Scarabs, Orb of Binding и т.д.) — для апгрейда камней опирайся ТОЛЬКО на актуальные 21/20, Empower/Enlighten/Enhance, Transfigured и Exceptional/Greater саппорты из приложенной базы RePoE 3.30!
 Выдели главные узкие места по урону и выживаемости, составь 4–5 приоритетных апгрейдов (от самого выгодного по соотношению цена/прирост к более дорогим) в рамках указанного бюджета, и для 2–3 самых важных слотов приложи готовый валидный предмет в формате PoB (Rarity / Name / Base / Implicits / моды на английском) для вставки через Items -> Create Custom в Path of Building.`;
 
-  const response = await runWithRetryAndFallback((modelName) =>
+  const response = await runWithRetryAndFallback((modelName, abortSignal) =>
     ai.models.generateContent({
       model: modelName,
       contents: prompt,
       config: {
         systemInstruction: POE_COACH_RULES,
         ...getThinkingConfigForModel(modelName, ThinkingLevel.LOW),
+        abortSignal,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -441,7 +484,7 @@ export async function analyzeBuildWithAI(
               type: Type.ARRAY,
               items: { type: Type.STRING },
               description:
-                'Советы по связкам камней, качеству, Awakened-версиям и правильной настройке Config в PoB.',
+                'На русском языке: советы по связкам камней (21/20, Empower/Enlighten/Enhance, актуальные Transfigured и Exceptional/Greater саппорты из RePoE 3.30 — БЕЗ удалённых обычных Awakened-саппортов!) и правильной настройке Config в PoB.',
             },
           },
           required: [
@@ -472,7 +515,7 @@ export async function craftPoBItemWithAI(
   requirements: string
 ): Promise<CraftItemResult> {
   const ai = getGenAIClient();
-  const buildContext = buildContextForAI(build);
+  const buildContext = buildCraftContextForAI(build, slot);
   const currentItem =
     build.equipment.find((i) => i.slot === slot) ||
     build.flasks.find((i) => i.slot === slot) ||
@@ -486,144 +529,132 @@ export async function craftPoBItemWithAI(
 
   const targetInstructions = pastedRef
     ? `2. ГЛАВНОЕ ТРЕБОВАНИЕ — КРАФТ ПО ОБРАЗЦУ ИГРОКА: Игрок вставил конкретный предмет из игры / PoB («${pastedRef.name}», база «${pastedRef.baseType}»).
-   - Ты ОБЯЗАН спроектировать план крафта ИМЕННО ПОД ЭТИ СТАТЫ И БАЗУ с образца (учитывая все указанные Fractured, Implicit, Explicit и Crafted моды, Influence и дополнительный комментарий игрока, если он есть).
-   - В поле pobCustomItem ОБЯЗАТЕЛЬНО сохрани базу «${pastedRef.baseType}» (или укажи, если нужна чуть другая, только если на этой базе мод невозможен) и включи ВСЕ целевые статы/моды с вставленного предмета в валидном формате PoB!
-   - Если указанный бюджет (${budget}) меньше, чем стоит 100% идеальная копия с T1-тирами всех 6 модов — честно предупреди об этом на русском, сделай реалистичные тиры под бюджет в pobCustomItem (сохранив ВСЕ ключевые нужные статы с образца) и распиши, как именно скрафтить эти моды максимально дёшево (какой мод взять Fractured, чем роллить, где метамоды/Harvest/Veiled/станок).`
+   - Спроектируй план крафта ИМЕННО ПОД ЭТИ СТАТЫ И БАЗУ с образца (учитывая Fractured, Implicit, Explicit и Crafted моды, Influence и комментарий игрока).
+   - В поле pobCustomItem сохрани базу «${pastedRef.baseType}» и включи ВСЕ целевые статы с образца в валидном формате PoB.
+   - Если бюджет (${budget}) меньше полной T1-копии — честно отметь это на русском, сделай реалистичные тиры под бюджет в pobCustomItem и распиши самый дешёвый путь крафта.`
     : `2. Сгенерируй конкретный, реалистичный для PoE 1 предмет (редкий с правильными префиксами/суффиксами или оптимальный уник) под указанный бюджет.`;
 
   const prompt = `${buildContext}
 ${repoeCraftHint ? `\n${repoeCraftHint}\n` : ''}${livePricesHint ? `\n${livePricesHint}\n` : ''}${pastedRefBlock}
-=== ЗАПРОС НА ПОДБОР И ПОДРОБНЫЙ КРАФТ ПРЕДМЕТА ДЛЯ POB ===
+=== ЗАПРОС НА ПОДБОР И КРАФТ ПРЕДМЕТА ДЛЯ POB ===
 Целевой слот: ${slot}
-Текущий предмет в слоте билда: ${currentItem ? `${currentItem.name} (${currentItem.baseType}) — ${[...currentItem.implicits, ...currentItem.explicits, ...currentItem.craftedMods].join('; ')}` : 'Слот пуст'}
+Текущий предмет: ${currentItem ? `${currentItem.name} (${currentItem.baseType}) — ${[...currentItem.implicits, ...currentItem.explicits, ...currentItem.craftedMods].join('; ')}` : 'Слот пуст'}
 Бюджет: ${budget}
-Пожелания игрока: ${pastedRef ? (pastedRef.extraNotes || 'Скрафтить предмет со статами с вставленного выше образца') : (requirements || 'Максимально эффективный апгрейд под текущие дыры в билде')}
+Пожелания игрока: ${pastedRef ? (pastedRef.extraNotes || 'Скрафтить предмет со статами с вставленного образца') : (requirements || 'Максимально эффективный апгрейд под текущие дыры в билде')}
 
 ЗАДАЧА:
-1. ЯЗЫК ОТВЕТА (СТРОГО ОБЯЗАТЕЛЬНО): ВСЕ текстовые поля JSON — itemTitle, estimatedCost, baseRecommendation, overallSuccessOdds, whyUpgrade, currencyShoppingList (quantity, estimatedCost, purpose), detailedSteps (title, instruction, currencyNeeded, estimatedOdds, warningOrTip), craftingSteps, tradeSearchFilters — ПИШИ СТРОГО НА РУССКОМ ЯЗЫКЕ! Не переходи на английский язык, даже если входные данные RePoE или вставленный предмет на английском. На английском разрешено писать ТОЛЬКО само поле pobCustomItem и игровые названия предметов/валюты/модов PoE 1 внутри русских предложений (например: «Купите базу Amethyst Ring с ilvl 84+ и заспамьте Deafening Essence of Anger»).
+1. ЯЗЫК ОТВЕТА (СТРОГО): ВСЕ текстовые поля JSON — itemTitle, estimatedCost, baseRecommendation, overallSuccessOdds, whyUpgrade, currencyShoppingList, detailedSteps, tradeSearchFilters — пиши СТРОГО НА РУССКОМ ЯЗЫКЕ (на английском — ТОЛЬКО pobCustomItem и игровые термины/моды PoE 1 внутри русских фраз).
 ${targetInstructions}
-3. Поле pobCustomItem ДОЛЖНО быть в точном формате Path of Building на английском языке, чтобы игрок скопировал его и вставил в PoB через Items -> Create Custom без ошибок парсинга.
-4. РАСПИШИ КРАФТ МАКСИМАЛЬНО ПОДРОБНО НА РУССКОМ ЯЗЫКЕ (НЕ КРАТКО!):
-   - Укажи в baseRecommendation (на русском) точную базу из RePoE, минимальный Item Level (под нужные T1/T2 тиры), нужен ли Fractured-мод или Influence, и почему именно эта база.
-   - Составь currencyShoppingList (на русском): полный список валюты/материалов (база, эссенции, фоссилы/резонаторы, Harvest Lifeforce, Wild Bristle Matron / Divine Orbs на метамоды, Eldritch Ichors/Embers/Annuls, Orb of Annulment, Veiled Orb и т.д.) с примерным количеством и стоимостью каждого пункта.
-   - Составь detailedSteps из 5–7 ПОДРОБНЫХ шагов НА РУССКОМ ЯЗЫКЕ: в каждом шаге дай развёрнутую инструкцию (3–5 предложений на русском: что именно нажимать, какие моды/тиры ловить, когда останавливаться, какие префиксы/суффиксы должны остаться открытыми), точное количество валюты для этого шага, реалистичные шансы/среднее число попыток на основе весов RePoE (например «~1 из 16 (~6.2%), в среднем 15–20 эссенций» или «100% гарантия со станка»), и совет/план спасения (warningOrTip) на случай, если аффиксы забились или прокнул лишний мод.
-   - Если для этого слота и бюджета разумнее купить готовый уник или готовую вещь — честно объясни это на русском, но всё равно распиши альтернативный пошаговый крафт редкой вещи (или доводку уника: качество, катализаторы, намазка, коррапт/линки/цвета сокетов).`;
+3. Поле pobCustomItem — в точном формате Path of Building (Items -> Create Custom) на английском.
+4. План крафта должен быть практичным, точным и без воды:
+   - baseRecommendation (2–3 предложения): лучшая база из RePoE, минимальный ilvl, нужен ли Fractured/Influence.
+   - currencyShoppingList (4–7 пунктов): нужная валюта/материалы, количество и ориентир цены.
+   - detailedSteps (4–6 чётких шагов): в каждом шаге 2–3 конкретных предложения (что нажимать, какие моды/тиры ловить, какие аффиксы держать открытыми), валюта, реалистичный шанс/попытки по весам RePoE и короткий план спасения (warningOrTip).
+   - Если выгоднее купить готовый уник/вещь — честно напиши об этом и дай пошаговый план доводки или альтернативный крафт редкой базы.`;
 
-  const response = await runWithRetryAndFallback((modelName) =>
-    ai.models.generateContent({
-      model: modelName,
-      contents: prompt,
-      config: {
-        systemInstruction: POE_COACH_RULES,
-        ...getThinkingConfigForModel(modelName, ThinkingLevel.LOW),
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            itemTitle: {
-              type: Type.STRING,
-              description: 'На русском языке: понятное название рекомендуемого предмета и его базы (например: «Редкое кольцо Amethyst Ring на Chaos Res, HP и урон»).',
-            },
-            slot: { type: Type.STRING },
-            estimatedCost: {
-              type: Type.STRING,
-              description: 'На русском языке: итоговая оценка стоимости крафта в Chaos / Divine Orbs (например: «5–8 Divine Orbs в среднем, от 3 Div при везении»).',
-            },
-            baseRecommendation: {
-              type: Type.STRING,
-              description:
-                'СТРОГО НА РУССКОМ ЯЗЫКЕ: подробная рекомендация по базе предмета из RePoE, минимальный Item Level (ilvl), нужен ли Fractured-мод или Influence и почему именно эта база подходит билду.',
-            },
-            overallSuccessOdds: {
-              type: Type.STRING,
-              description:
-                'СТРОГО НА РУССКОМ ЯЗЫКЕ: сводка по шансам и разбросу — среднее число попыток/роллов, на каком шаге главный рандом и оценка рисков.',
-            },
-            pobCustomItem: {
-              type: Type.STRING,
-              description:
-                'ТОЛЬКО это поле на английском: валидный текст предмета для PoB Create Custom (строки Rarity, Name, Base, Item Level, Implicits, моды).',
-            },
-            whyUpgrade: {
-              type: Type.STRING,
-              description:
-                'СТРОГО НА РУССКОМ ЯЗЫКЕ: подробное сравнение с текущим предметом и какие проблемы билда закрывает эта вещь.',
-            },
-            currencyShoppingList: {
-              type: Type.ARRAY,
-              description: 'Полный список валюты и расходников, которые нужно подготовить до начала крафта (описания на русском языке).',
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  currency: { type: Type.STRING, description: 'Название валюты/эссенции/фоссила/базы (можно с русским пояснением).' },
-                  quantity: { type: Type.STRING, description: 'На русском: примерное количество (например: «15–25 шт.» или «2 500 Vivid Lifeforce»).' },
-                  estimatedCost: { type: Type.STRING, description: 'На русском: примерная цена в Chaos / Divine (например: «~1.5 Divine» или «~80 Chaos»).' },
-                  purpose: { type: Type.STRING, description: 'СТРОГО НА РУССКОМ ЯЗЫКЕ: для какого этапа крафта используется этот расходник.' },
+  const response = await runWithRetryAndFallback(
+    (modelName, abortSignal) =>
+      ai.models.generateContent({
+        model: modelName,
+        contents: prompt,
+        config: {
+          systemInstruction: POE_COACH_RULES,
+          ...getThinkingConfigForModel(modelName, ThinkingLevel.LOW),
+          abortSignal,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              itemTitle: {
+                type: Type.STRING,
+                description: 'На русском: короткое название предмета и базы.',
+              },
+              slot: { type: Type.STRING },
+              estimatedCost: {
+                type: Type.STRING,
+                description: 'На русском: итоговая оценка стоимости в Chaos / Divine Orbs.',
+              },
+              baseRecommendation: {
+                type: Type.STRING,
+                description:
+                  'На русском (2–3 предложения): база из RePoE, минимальный ilvl, нужен ли Fractured/Influence.',
+              },
+              overallSuccessOdds: {
+                type: Type.STRING,
+                description:
+                  'На русском (2–3 предложения): среднее число попыток, главный рандом и оценка рисков.',
+              },
+              pobCustomItem: {
+                type: Type.STRING,
+                description:
+                  'ТОЛЬКО на английском: валидный текст предмета для PoB Create Custom (Rarity, Name, Base, Item Level, Implicits, моды).',
+              },
+              whyUpgrade: {
+                type: Type.STRING,
+                description: 'На русском (2–3 предложения): почему это апгрейд для билда.',
+              },
+              currencyShoppingList: {
+                type: Type.ARRAY,
+                description: '4–7 позиций нужной валюты и материалов (описания на русском).',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    currency: { type: Type.STRING, description: 'Валюта/эссенция/фоссил/база.' },
+                    quantity: { type: Type.STRING, description: 'Примерное количество.' },
+                    estimatedCost: { type: Type.STRING, description: 'Ориентир цены в Chaos/Divine.' },
+                    purpose: { type: Type.STRING, description: 'На русском: для какого этапа.' },
+                  },
+                  required: ['currency', 'quantity', 'estimatedCost', 'purpose'],
                 },
-                required: ['currency', 'quantity', 'estimatedCost', 'purpose'],
+              },
+              detailedSteps: {
+                type: Type.ARRAY,
+                description: '4–6 практичных шагов крафта на русском с валютой, шансами и советом при неудаче.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    stepNumber: { type: Type.INTEGER },
+                    title: { type: Type.STRING, description: 'На русском: заголовок шага.' },
+                    instruction: {
+                      type: Type.STRING,
+                      description:
+                        'На русском (2–3 конкретных предложения): что нажимать, какие моды/тиры ловить и когда переходить дальше.',
+                    },
+                    currencyNeeded: { type: Type.STRING, description: 'На русском: валюта и количество.' },
+                    estimatedOdds: {
+                      type: Type.STRING,
+                      description: 'На русском: шанс и среднее число попыток по весам RePoE.',
+                    },
+                    warningOrTip: {
+                      type: Type.STRING,
+                      description: 'На русском (1–2 предложения): что делать при неудаче / забитых аффиксах.',
+                    },
+                  },
+                  required: ['stepNumber', 'title', 'instruction', 'currencyNeeded', 'estimatedOdds'],
+                },
+              },
+              tradeSearchFilters: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '3–5 фильтров для pathofexile.com/trade.',
               },
             },
-            detailedSteps: {
-              type: Type.ARRAY,
-              description: '5–7 максимально подробных шагов крафта СТРОГО НА РУССКОМ ЯЗЫКЕ с валютой, шансами и действиями при неудаче.',
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  stepNumber: { type: Type.INTEGER },
-                  title: {
-                    type: Type.STRING,
-                    description: 'СТРОГО НА РУССКОМ ЯЗЫКЕ: понятный заголовок шага (например: «Подготовка базы ilvl 84+ и заточка катализаторами»).',
-                  },
-                  instruction: {
-                    type: Type.STRING,
-                    description:
-                      'СТРОГО НА РУССКОМ ЯЗЫКЕ: развёрнутое пошаговое объяснение (3–5 предложений): что нажимать, какие именно моды/тиры ловить, какие префиксы/суффиксы держать открытыми и когда переходить к следующему шагу.',
-                  },
-                  currencyNeeded: {
-                    type: Type.STRING,
-                    description: 'На русском языке: точная валюта и ориентировочное количество/стоимость на этом шаге.',
-                  },
-                  estimatedOdds: {
-                    type: Type.STRING,
-                    description:
-                      'СТРОГО НА РУССКОМ ЯЗЫКЕ: оценка шанса и среднего числа попыток по весам RePoE (например: «~5–7% за клик · в среднем 14–20 попыток» или «100% гарантированно со станка»).',
-                  },
-                  warningOrTip: {
-                    type: Type.STRING,
-                    description:
-                      'СТРОГО НА РУССКОМ ЯЗЫКЕ: практический совет или план спасения при неудаче (что делать, если забились все 3 префикса/суффикса или выпал лишний мод).',
-                  },
-                },
-                required: ['stepNumber', 'title', 'instruction', 'currencyNeeded', 'estimatedOdds'],
-              },
-            },
-            craftingSteps: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'СТРОГО НА РУССКОМ ЯЗЫКЕ: краткий чек-лист тех же шагов (по 1 строке на шаг).',
-            },
-            tradeSearchFilters: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: 'На русском языке (с английскими названиями модов): какие фильтры выставить на pathofexile.com/trade, чтобы купить похожую вещь или базу.',
-            },
+            required: [
+              'itemTitle',
+              'slot',
+              'estimatedCost',
+              'baseRecommendation',
+              'overallSuccessOdds',
+              'pobCustomItem',
+              'whyUpgrade',
+              'currencyShoppingList',
+              'detailedSteps',
+              'tradeSearchFilters',
+            ],
           },
-          required: [
-            'itemTitle',
-            'slot',
-            'estimatedCost',
-            'baseRecommendation',
-            'overallSuccessOdds',
-            'pobCustomItem',
-            'whyUpgrade',
-            'currencyShoppingList',
-            'detailedSteps',
-            'craftingSteps',
-            'tradeSearchFilters',
-          ],
         },
-      },
-    })
+      }),
+    { primaryTimeoutMs: 14000, fallbackTimeoutMs: 40000 }
   );
 
   const text = (response.text ?? '').trim();
@@ -631,7 +662,16 @@ ${targetInstructions}
     throw new Error('Не удалось сгенерировать предмет для PoB.');
   }
 
-  return JSON.parse(extractJsonObject(text)) as CraftItemResult;
+  const parsed = JSON.parse(extractJsonObject(text)) as Omit<CraftItemResult, 'craftingSteps'> & {
+    craftingSteps?: string[];
+  };
+  return {
+    ...parsed,
+    craftingSteps:
+      Array.isArray(parsed.craftingSteps) && parsed.craftingSteps.length > 0
+        ? parsed.craftingSteps
+        : (parsed.detailedSteps || []).map((s) => s.title),
+  };
 }
 
 function detectCraftSlotFromMessage(text: string): string | null {
@@ -673,12 +713,16 @@ export async function streamBuildChat(
   const repoeCraftHint = detectedSlot
     ? getRePoECraftingContextForSlot(detectedSlot, build, currentSlotItem?.baseType)
     : '';
+  const gemContext = getRePoEGemContextForBuild(build);
   const livePricesHint = getLivePricesContextForCrafting();
+  const activeLeague = getActiveEconomyLeague();
 
   const systemInstruction = `${POE_COACH_RULES}
 
-Ниже полные данные активного билда игрока из Path of Building. Всегда используй их в ответах:
-${buildContext}${repoeCraftHint ? `\n\n${repoeCraftHint}` : ''}${livePricesHint ? `\n\n${livePricesHint}` : ''}`;
+Актуальная лига пользователя: ${activeLeague} (PoE 1 патч 3.30 Covens of Umbra).
+
+Ниже полные данные активного билда игрока из Path of Building и актуальной базы RePoE 3.30. Всегда опирайся на них в ответах и никогда не выдумывай удалённые или непроверенные механики:
+${buildContext}${gemContext ? `\n\n${gemContext}` : ''}${repoeCraftHint ? `\n\n${repoeCraftHint}` : ''}${livePricesHint ? `\n\n${livePricesHint}` : ''}`;
 
   const contents = messages.slice(-14).map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
@@ -691,12 +735,14 @@ ${buildContext}${repoeCraftHint ? `\n\n${repoeCraftHint}` : ''}${livePricesHint 
   res.flushHeaders?.();
 
   try {
-    const stream = await runWithRetryAndFallback((modelName) =>
+    const stream = await runWithRetryAndFallback((modelName, abortSignal) =>
       ai.models.generateContentStream({
         model: modelName,
         contents,
         config: {
           systemInstruction,
+          ...getThinkingConfigForModel(modelName, ThinkingLevel.LOW),
+          abortSignal,
         },
       })
     );

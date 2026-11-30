@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  Cpu,
   ExternalLink,
   Info,
   KeyRound,
@@ -11,6 +13,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Share2,
   SlidersHorizontal,
   Store,
   Trash2,
@@ -103,6 +106,8 @@ export function MarketUpgradesTab({
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<MarketSearchResponse | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [exportingItemId, setExportingItemId] = useState<string | null>(null);
+  const [exportErrorById, setExportErrorById] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (initialSlot && allSlots.includes(initialSlot)) {
@@ -269,6 +274,41 @@ export function MarketUpgradesTab({
       setTimeout(() => setCopiedId((prev) => (prev === key ? null : prev)), 2000);
     } catch {
       // Ignore clipboard permission errors
+    }
+  };
+
+  const handleExportBuildWithListing = async (itemId: string, pobCopyText: string) => {
+    if (!build.pobCode) return;
+    setExportingItemId(itemId);
+    setExportErrorById((prev) => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    try {
+      const res = await fetch('/api/pob-engine/simulate-item', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pobCode: build.pobCode,
+          slot: selectedSlot,
+          itemText: pobCopyText,
+          includeExportCode: true,
+        }),
+      });
+      const data = await res.json();
+      const exportedCode = data?.simulation?.exportedPoBCode;
+      if (!res.ok || !exportedCode) {
+        throw new Error(data?.error || data?.simulation?.error || 'Движок PoB не смог экспортировать обновлённый код билда.');
+      }
+      await handleCopy(exportedCode as string, `export-${itemId}`);
+    } catch (err) {
+      setExportErrorById((prev) => ({
+        ...prev,
+        [itemId]: err instanceof Error ? err.message : 'Ошибка экспорта билда.',
+      }));
+    } finally {
+      setExportingItemId(null);
     }
   };
 
@@ -728,35 +768,70 @@ export function MarketUpgradesTab({
                         </div>
 
                         <div className="flex flex-col items-end gap-1 shrink-0">
-                          <span className="px-2.5 py-1 rounded-md border border-[#3B3020] bg-[#1C1710] font-mono text-xs font-semibold text-[#F5DC9B]">
-                            {item.priceLabel}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {imp.isExactPoB && (
+                              <span
+                                title="Точный расчёт через движок Path of Building (LuaJIT)"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#244736] bg-[#102018] text-[10px] font-medium text-[#7CE5B5]"
+                              >
+                                <Cpu className="w-3 h-3" />
+                                <span>Точно PoB</span>
+                              </span>
+                            )}
+                            <span className="px-2.5 py-1 rounded-md border border-[#3B3020] bg-[#1C1710] font-mono text-xs font-semibold text-[#F5DC9B]">
+                              {item.priceLabel}
+                            </span>
+                          </div>
                           {imp.hasImpact && (
-                            <div className="flex flex-wrap justify-end gap-1.5 text-[10px] font-mono tabular-nums">
-                              {Math.abs(imp.dpsPercent) >= 0.1 && (
+                            <div className="flex flex-wrap justify-end gap-2 text-[10px] font-mono tabular-nums">
+                              {Math.abs(imp.dpsPercent) >= 0.05 && (
                                 <span
                                   className={
                                     imp.dpsDelta >= 0 ? 'text-[#6EE7B7]' : 'text-[#F07171]'
                                   }
                                 >
-                                  ≈ {formatSignedCompact(imp.dpsDelta)} DPS (
+                                  {imp.isExactPoB ? '' : '≈ '}
+                                  {formatSignedCompact(imp.dpsDelta)} DPS (
                                   {formatSignedPct(imp.dpsPercent)})
                                 </span>
                               )}
-                              {Math.abs(imp.ehpPercent) >= 0.1 && (
+                              {Math.abs(imp.ehpPercent) >= 0.05 && (
                                 <span
                                   className={
                                     imp.ehpDelta >= 0 ? 'text-[#7DD3FC]' : 'text-[#F07171]'
                                   }
                                 >
-                                  ≈ {formatSignedCompact(imp.ehpDelta)} EHP (
+                                  {imp.isExactPoB ? '' : '≈ '}
+                                  {formatSignedCompact(imp.ehpDelta)} EHP (
                                   {formatSignedPct(imp.ehpPercent)})
                                 </span>
                               )}
+                              {imp.isExactPoB &&
+                                typeof imp.physMaxHitDelta === 'number' &&
+                                Math.abs(imp.physMaxHitDelta) >= 100 && (
+                                  <span
+                                    className={
+                                      imp.physMaxHitDelta >= 0 ? 'text-[#C4B5FD]' : 'text-[#F07171]'
+                                    }
+                                  >
+                                    {formatSignedCompact(imp.physMaxHitDelta)} Phys Max
+                                  </span>
+                                )}
                             </div>
                           )}
                         </div>
                       </div>
+
+                      {imp.constraintWarnings && imp.constraintWarnings.length > 0 && (
+                        <div className="rounded-lg border border-[#5B2A2A] bg-[#211214] px-3 py-2 text-[11px] text-[#F5B5B5] flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#F07171] shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            {imp.constraintWarnings.map((warn, wi) => (
+                              <div key={wi}>{warn}</div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       <div className="space-y-1 text-xs border-t border-[#1E2430] pt-2.5">
                         {item.enchantMods.map((m, i) => (
@@ -819,7 +894,31 @@ export function MarketUpgradesTab({
                               : 'Копировать в PoB (Create Custom)'}
                           </span>
                         </button>
+                        {build.pobCode && (
+                          <button
+                            type="button"
+                            disabled={exportingItemId === item.id}
+                            onClick={() => void handleExportBuildWithListing(item.id, item.pobCopyText)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#274636] bg-[#112019] hover:border-[#52D69A] disabled:opacity-50 text-xs text-[#9CE3BE] cursor-pointer"
+                          >
+                            {exportingItemId === item.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : copiedId === `export-${item.id}` ? (
+                              <Check className="w-3.5 h-3.5 text-[#52D69A]" />
+                            ) : (
+                              <Share2 className="w-3.5 h-3.5 text-[#6EE7B7]" />
+                            )}
+                            <span>
+                              {copiedId === `export-${item.id}`
+                                ? 'Код билда скопирован!'
+                                : 'В PoB с вещью (код билда)'}
+                            </span>
+                          </button>
+                        )}
                       </div>
+                      {exportErrorById[item.id] && (
+                        <div className="text-[11px] text-[#F3B1B1]">{exportErrorById[item.id]}</div>
+                      )}
                     </div>
                   );
                 })}
